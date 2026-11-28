@@ -1,0 +1,4 @@
+include .env.example
+include Makefile
+include docker-compose.yml
+include uv.lock

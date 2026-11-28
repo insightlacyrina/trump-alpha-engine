@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Trump Alpha Engine · 政策与市场</title>
+  <link rel="stylesheet" href="/assets/dashboard.css">
+  <script src="/assets/dashboard.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="masthead">
+      <div><div class="brand">TRUMP ALPHA ENGINE</div><h1>政策与市场</h1></div>
+      <div class="sync" id="sync" role="status">正在连接</div>
+    </header>
+    <div class="overview">
+      <section aria-labelledby="quota-title" class="panel">
+        <div class="panel-head"><h2 id="quota-title">AI Studio 免费额度</h2><span id="quota-model"></span></div>
+        <div class="quota" id="quota"></div>
+        <p id="quota-meta"></p>
+      </section>
+      <section aria-labelledby="pipeline-title" class="panel">
+        <div class="panel-head"><h2 id="pipeline-title">流水线</h2><span id="market"></span></div>
+        <div class="quota" id="pipeline"></div>
+        <p id="issues"></p>
+      </section>
+    </div>
+    <section class="section" aria-labelledby="paper-title">
+      <div class="section-head"><h2 id="paper-title">模拟盘</h2><span id="paper-meta"></span></div>
+      <div class="table-wrap"><table>
+        <thead><tr><th scope="col">观察窗口</th><th scope="col">完成样本</th><th scope="col">胜率</th><th scope="col">盈亏比</th><th scope="col">最大回撤</th></tr></thead>
+        <tbody id="paper"></tbody>
+      </table></div>
+      <div id="paper-signals"></div>
+    </section>
+    <section class="section" aria-labelledby="events-title">
+      <div class="section-head"><h2 id="events-title">近期信号</h2><span id="signal-meta"></span></div>
+      <div id="events" class="events"><p>等待处理结果。</p></div>
+    </section>
+    <section id="review" hidden class="section" aria-labelledby="review-title">
+      <div class="section-head"><h2 id="review-title">收盘复盘</h2><span id="review-date"></span></div>
+      <div id="review-body"></div>
+    </section>
+  </main>
+</body>
+</html>

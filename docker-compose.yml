@@ -1,0 +1,115 @@
+name: trump-alpha-engine
+
+services:
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v26.3.1
+    command:
+      - redpanda
+      - start
+      - "--kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092"
+      - "--advertise-kafka-addr=internal://redpanda:9092,external://127.0.0.1:19092"
+      - "--rpc-addr=redpanda:33145"
+      - "--advertise-rpc-addr=redpanda:33145"
+      - "--smp=1"
+      - "--memory=1G"
+      - "--reserve-memory=0M"
+      - "--overprovisioned"
+      - "--check=false"
+      - "--unsafe-bypass-fsync=false"
+      - --set
+      - redpanda.auto_create_topics_enabled=false
+    environment:
+      REDPANDA_PROTECTED_MODE: "false"
+    ports:
+      - "127.0.0.1:19092:19092"
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    mem_limit: 1408m
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "info", "-X", "brokers=redpanda:9092"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  topics:
+    image: docker.redpanda.com/redpandadata/redpanda:v26.3.1
+    entrypoint: ["rpk"]
+    command:
+      - topic
+      - create
+      - raw.social
+      - raw.policy
+      - raw.sec
+      - raw.media
+      - enriched.signals
+      - trade.proposals
+      - "--if-not-exists"
+      - "--partitions=1"
+      - "--replicas=1"
+      - "--topic-config=retention.ms=604800000"
+      - "--topic-config=retention.bytes=134217728"
+      - "--topic-config=segment.bytes=16777216"
+      - "--topic-config=max.message.bytes=10485760"
+      - "--topic-config=write.caching=false"
+
+      - "-X"
+      - "brokers=redpanda:9092"
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    mem_limit: 128m
+
+  redis:
+    image: redis:8.2-alpine
+    command:
+      - redis-server
+      - "--appendonly"
+      - "yes"
+      - "--appendfsync"
+      - "always"
+      - "--maxmemory"
+      - "96mb"
+      - "--maxmemory-policy"
+      - "noeviction"
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis-data:/data
+    mem_limit: 256m
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.2
+    ports:
+      - "127.0.0.1:6333:6333"
+    volumes:
+      - qdrant-data:/qdrant/storage
+    environment:
+      QDRANT__TELEMETRY_DISABLED: "true"
+      QDRANT__STORAGE__PERFORMANCE__MAX_SEARCH_THREADS: "2"
+      QDRANT__STORAGE__OPTIMIZERS__MAX_OPTIMIZATION_THREADS: "1"
+    mem_limit: 576m
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -ec
+        - |
+          exec 3<>/dev/tcp/127.0.0.1/6333
+          printf 'GET /readyz HTTP/1.0\r\n\r\n' >&3
+          head -n 1 <&3 | grep -q ' 200 '
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  redpanda-data:
+  redis-data:
+  qdrant-data:
