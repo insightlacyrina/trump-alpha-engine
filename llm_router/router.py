@@ -5,6 +5,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from time import monotonic
 from typing import Generic, Protocol, TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -28,6 +29,17 @@ class RoutingResult(Generic[T]):
     backend: str
     reason: str
     thinking_level: ThinkingLevel
+    elapsed_ms: int = 0
+    reserved_input_tokens: int | None = None
+    usage: dict | None = None
+    model_version: str | None = None
+
+    def metadata(self) -> dict:
+        return {
+            "backend": self.backend, "reason": self.reason, "level": self.thinking_level,
+            "elapsed_ms": self.elapsed_ms, "reserved_input_tokens": self.reserved_input_tokens,
+            "usage": self.usage, "model_version": self.model_version,
+        }
 
 
 class Router:
@@ -42,6 +54,8 @@ class Router:
         self, request_id: str, prompt: str, local_prompt: str, fallback: T, *,
         level: ThinkingLevel, admitted: bool, review: bool = False,
     ) -> RoutingResult[T]:
+        start = monotonic()
+        reserved = None
         schema = type(fallback)
         reason = "cloud_disabled" if admitted else "local_funnel"
         if admitted and self.provider:
@@ -56,8 +70,12 @@ class Router:
                     if self.claim_attempt and not self.claim_attempt(request_id):
                         reason = "already_attempted"
                     else:
+                        reserved = estimated_input
                         output = await self.provider.generate(prompt, schema, level)
-                        return RoutingResult(output, MODEL, "", level)
+                        result_usage = getattr(self.provider, "usage", None)
+                        usage = result_usage.get() if result_usage is not None else None
+                        return RoutingResult(output, MODEL, "", level, round(1000 * (monotonic() - start)), reserved,
+                                             usage, (usage or {}).get("model_version") or MODEL)
             except ProviderRateLimit:
                 reason = "provider_429"
                 try:
@@ -70,7 +88,11 @@ class Router:
                 reason = f"cloud_{type(exc).__name__.lower()}"
         if self.local:
             try:
-                return RoutingResult(await self.local.complete(local_prompt, schema), "local_llm", reason, level)
+                output = await self.local.complete(local_prompt, schema)
+                model = getattr(getattr(self.local, "model", None), "name", None)
+                return RoutingResult(output, "local_llm", reason, level, round(1000 * (monotonic() - start)),
+                                     reserved, model_version=model)
             except (LocalUnavailable, ValidationError, OSError, TimeoutError):
                 pass
-        return RoutingResult(fallback, "local_rules", reason, level)
+        return RoutingResult(fallback, "local_rules", reason, level, round(1000 * (monotonic() - start)),
+                             reserved, model_version="rules-v2")

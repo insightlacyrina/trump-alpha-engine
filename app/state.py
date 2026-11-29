@@ -68,7 +68,8 @@ class State:
             self.db.execute("""
                 UPDATE events SET status='screened', day=?, countable=1, eligible=?, score=?,
                 priority=?, parsed=?, screen=?, run_after=?, attempts=0 WHERE id=?
-            """, (day, int(eligible), screen["score"], screen["priority"], event.model_dump_json(),
+            """, (day, int(eligible), screen.get("inference_value", {}).get("value_of_information", screen["score"]),
+                  screen["priority"], event.model_dump_json(),
                   encode(screen), now.timestamp() + delay, event.id))
             self._enqueue("enriched.signals", event.id, {
                 "id": event.id, "published_at": event.published_at.isoformat(), "title": event.title, **screen,
@@ -81,11 +82,9 @@ class State:
                 UPDATE events SET status='done', result=?, completed=?, attempts=0,
                 day=COALESCE(day,?), countable=MAX(countable,?) WHERE id=?
             """, (encode(result), now.timestamp(), day, int(countable), event_id))
-            if "strategy" in result:
+            if "strategy" in result or result.get("execution_event"):
                 self._enqueue("trade.proposals", event_id, result)
-                if result.get("public_evidence"):
-                    self._enqueue_alerts(event_id, result)
-            elif "verification" in result and result.get("public_evidence"):
+            if result.get("public_evidence") and ("strategy" in result or "verification" in result):
                 self._enqueue_alerts(event_id, result)
 
     def admit(self, now: datetime, percentage: int) -> None:
@@ -102,8 +101,8 @@ class State:
                 self.db.execute("""
                     UPDATE events SET admitted=1 WHERE id IN (
                         SELECT id FROM events WHERE status='screened' AND day=? AND run_after<=?
-                        AND eligible=1 ORDER BY CASE priority WHEN 'P0' THEN 0 ELSE 1 END,
-                        score DESC, created ASC LIMIT ?
+                        AND eligible=1 ORDER BY score DESC, CASE priority WHEN 'P0' THEN 0 ELSE 1 END,
+                        created ASC LIMIT ?
                     )
                 """, (day, now.timestamp(), budget))
             self.db.execute("""

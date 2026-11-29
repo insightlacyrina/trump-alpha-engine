@@ -161,7 +161,8 @@ async def test_paper_catches_up_and_replay_cannot_change_entry_or_checks(store):
     stats = engine.performance()
     assert stats["signals"] == 1 and stats["observations"] == 3
     assert stats["proposed_horizon"]["win_rate"] == 1
-    assert stats["by_horizon"]["5d"]["max_drawdown"] == pytest.approx(1 - 98 / 101)
+    assert stats["by_horizon"]["5d"]["max_drawdown"] is None
+    assert stats["by_horizon"]["5d"]["mean_signal_return"] == pytest.approx(98 / 101 - 1)
 
 
 @pytest.mark.asyncio

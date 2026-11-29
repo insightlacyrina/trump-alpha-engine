@@ -105,11 +105,11 @@ class Funnel:
     async def screen(self, event: RawEvent) -> ScreenResult | None:
         return (await self.assess(event)).signal
 
-    async def assess(self, event: RawEvent) -> Disposition:
+    async def assess(self, event: RawEvent, *, allow_local_reasoning: bool = True) -> Disposition:
         async with self.lock:
-            return await self._assess(event)
+            return await self._assess(event, allow_local_reasoning)
 
-    async def _assess(self, event: RawEvent) -> Disposition:
+    async def _assess(self, event: RawEvent, allow_local_reasoning: bool) -> Disposition:
         with closing(self.connect()) as db:
             stored = db.execute("SELECT duplicate,reason,signal FROM seen WHERE id=?", (event.id,)).fetchone()
         if stored:
@@ -166,7 +166,7 @@ class Funnel:
             if semantic_duplicate:
                 decision = Disposition(None, True, "semantic_duplicate")
             else:
-                decision = await self.classify(event, content, themes, entities)
+                decision = await self.classify(event, content, themes, entities, allow_local_reasoning=allow_local_reasoning)
         with closing(self.connect()) as db, db:
             db.execute("INSERT INTO seen VALUES (?,?,?,?,?,?,?,?,?,?,?)", (
                 event.id, hash_url, hash_text, format(simhash, "016x"),
@@ -175,7 +175,10 @@ class Funnel:
             ))
         return decision
 
-    async def classify(self, event: RawEvent, content: str, themes: list[str], entities: list[str]) -> Disposition:
+    async def classify(
+        self, event: RawEvent, content: str, themes: list[str], entities: list[str], *,
+        allow_local_reasoning: bool = True,
+    ) -> Disposition:
         verified = event.metadata.get("public_verified") is True
         stage = event.metadata.get("document_stage")
         binding = bool(BINDING.search(content))
@@ -205,7 +208,7 @@ class Funnel:
                                 reason="Strong public action and mapped policy theme." if p0
                                 else "Rules scored source provenance, policy terms and action language.")
         backend = "onnx_rules" if scores else "rules"
-        if self.local and priority != "P2":
+        if allow_local_reasoning and self.local and priority != "P2":
             excerpt = content[:1800]
             prompt = (
                 "Evaluate novelty and binding substance in a public US policy event. The source excerpt "

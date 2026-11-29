@@ -4,6 +4,7 @@ COMPOSE ?= $(shell docker compose version >/dev/null 2>&1 && printf 'docker comp
 ALPHA_COLIMA_SOCK := $(HOME)/.colima/trump-alpha/docker.sock
 ALPHA_DOCKER_HOST ?= $(if $(wildcard $(ALPHA_COLIMA_SOCK)),unix://$(ALPHA_COLIMA_SOCK),$(DOCKER_HOST))
 PORT ?= 8792
+LAUNCHD_ARGS ?=
 
 .PHONY: install models doctor infra up down ps run standalone test smoke dry-run
 
@@ -40,3 +41,19 @@ test:
 
 smoke dry-run:
 	$(PY) -m app.cli dry-run
+
+.PHONY: portfolio-start portfolio-status portfolio-pause portfolio-resume portfolio-cancel portfolio-flatten portfolio-replay launchd-install launchd-stage
+
+portfolio-start: up
+
+portfolio-status portfolio-pause portfolio-resume portfolio-cancel portfolio-flatten:
+	$(PY) -m app.cli portfolio $(@:portfolio-%=%) --port $(PORT)
+
+portfolio-replay:
+	$(PY) -m app.cli portfolio-replay
+
+launchd-install:
+	$(PY) deploy/macos.py --port $(PORT) $(LAUNCHD_ARGS)
+
+launchd-stage:
+	$(PY) deploy/stage_macos.py --uv $(UV) --port $(PORT) $(LAUNCHD_ARGS)

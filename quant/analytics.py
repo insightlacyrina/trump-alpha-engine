@@ -121,17 +121,13 @@ def performance(rows: Iterable[dict]) -> dict:
     ordered = sorted(rows, key=lambda row: (row["observed_at"], row["signal_id"]))
     returns = [row["gross_return"] for row in ordered]
     gains, losses = [value for value in returns if value > 0], [-value for value in returns if value < 0]
-    equity = peak = 1.0
-    max_drawdown = 0.0
-    for value in returns:
-        equity *= max(0.0, 1 + value)
-        peak = max(peak, equity)
-        max_drawdown = max(max_drawdown, 1 - equity / peak)
     return {
         "n": len(returns),
         "win_rate": len(gains) / len(returns) if returns else None,
         "win_rate_ci95": _wilson(len(gains), len(returns)),
         "payoff_ratio": statistics.mean(gains) / statistics.mean(losses) if gains and losses else None,
         "profit_factor": sum(gains) / sum(losses) if losses else None,
-        "max_drawdown": max_drawdown if returns else None,
+        "mean_signal_return": statistics.mean(returns) if returns else None,
+        "max_drawdown": None,
+        "scope": "independent_fixed_horizon_signals",
     }

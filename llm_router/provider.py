@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from contextvars import ContextVar
 from typing import Literal, Protocol, TypeVar
 
 from google import auth, genai
@@ -87,6 +88,7 @@ class Gemini:
     def __init__(self, api_key: str, project_number: str, max_output_tokens: int, credentials_path: str = "") -> None:
         self.free_project = FreeProject(api_key, project_number, credentials_path)
         self.max_output_tokens = max_output_tokens
+        self.usage = ContextVar("gemini_usage", default=None)
         self.client = genai.Client(
             api_key=api_key, vertexai=False,
             http_options=types.HttpOptions(
@@ -98,6 +100,7 @@ class Gemini:
         await asyncio.to_thread(self.free_project.verify)
 
     async def generate(self, prompt: str, schema: type[T], level: ThinkingLevel) -> T:
+        self.usage.set(None)
         wire_level = "XHIGH" if level == "extra_high" else level.upper()
         try:
             result = await self.client.aio.models.generate_content(
@@ -111,6 +114,14 @@ class Gemini:
                     automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
                 ),
             )
+            usage = result.usage_metadata
+            self.usage.set({
+                "input_tokens": usage.prompt_token_count,
+                "output_tokens": usage.candidates_token_count,
+                "thinking_tokens": usage.thoughts_token_count,
+                "total_tokens": usage.total_token_count,
+                "model_version": result.model_version,
+            } if usage else {"model_version": result.model_version})
             return schema.model_validate_json(result.text or "")
         except errors.APIError as exc:
             if str(exc.code) == "429" or exc.status == "RESOURCE_EXHAUSTED":

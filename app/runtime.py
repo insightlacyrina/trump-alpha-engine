@@ -46,6 +46,7 @@ async def runtime(settings: Settings) -> AsyncIterator[Runtime]:
     from funnel.service import Funnel
     from parsers.service import Parser
     from quant import AlpacaIEXQuotes, QuantEngine, YFinanceMarket
+    from research.pit import PointInTimeStore
     from storage import MarketStore, PolicyGraph, VectorHistory
 
     root = settings.data_dir
@@ -56,13 +57,17 @@ async def runtime(settings: Settings) -> AsyncIterator[Runtime]:
             fcntl.flock(lockfile.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError(f"Another engine is using {root}") from None
+        pit = PointInTimeStore(root / "research_pit.duckdb", memory_limit="128MiB")
+        stack.callback(pit.close)
         state = State(root / "workflow.sqlite3")
         stack.callback(state.close)
         client = await stack.enter_async_context(httpx.AsyncClient(
-            timeout=httpx.Timeout(15, connect=5), headers={"User-Agent": "trump-alpha-engine/0.1"},
+            timeout=httpx.Timeout(15, connect=5), headers={"User-Agent": "trump-alpha-engine/0.2"},
         ))
         local = LocalModel(settings.llama_bin, settings.llama_model, settings.llama_gpu_layers)
         approved_hosts = {host.lower() for host in csv(settings.trusted_public_hosts)}
+        if settings.portfolio_truth_enabled:
+            approved_hosts.add("www.trumpstruth.org")
         parser = Parser(root / "versions.sqlite3", client, attachment_hosts=approved_hosts)
         funnel = Funnel(root / "funnel.sqlite3", local=local, finbert_path=settings.finbert_path,
                         bge_path=settings.bge_path)
@@ -97,12 +102,16 @@ async def runtime(settings: Settings) -> AsyncIterator[Runtime]:
         pipeline = Pipeline(
             state=state, parser=parser, funnel=funnel, graph=graph, vector=history, quant=quant,
             router=Router(gate, provider, local, state.claim_cloud_attempt), client=client, batch_seconds=settings.cloud_batch_seconds,
-            cloud_fraction=settings.cloud_fraction_pct, trusted_hosts=approved_hosts, use_bge=has_bge,
+            cloud_fraction=settings.cloud_fraction_pct, trusted_hosts=approved_hosts, use_bge=has_bge, pit=pit,
         )
         bus = (KafkaBus(settings.kafka_bootstrap) if settings.bus_backend == "kafka"
                else SQLiteBus(root / "bus.sqlite3"))
         await stack.enter_async_context(bus.start())
         runner = Runtime(settings, pipeline, bus, Alerts(client, settings), gate, client)
+        if settings.portfolio_enabled:
+            from app.portfolio_runtime import portfolio_runtime
+
+            runner.portfolio = await stack.enter_async_context(portfolio_runtime(settings, client))
         await runner.start()
         stack.push_async_callback(runner.stop)
         yield runner
@@ -118,11 +127,21 @@ class Runtime:
         self.alerts = alerts
         self.gate = gate
         self.client = client
+        self.portfolio = None
         self.tasks: list[asyncio.Task] = []
         self.problems: dict[str, str] = {}
 
     async def start(self) -> None:
-        from ingestion.plugins import Edgar, FederalRegister, OgeDisclosures, RSSFeed
+        from ingestion.plugins import (
+            Edgar,
+            FederalRegister,
+            GdeltDiscovery,
+            OgeDisclosures,
+            RSSFeed,
+            TrumpTruthRSS,
+            TruthSocialArchive,
+            WhiteHouseActions,
+        )
         from ingestion.service import CursorStore, Ingestor
 
         sources = []
@@ -134,6 +153,14 @@ class Runtime:
             sources.append(Edgar(self.client, self.settings.sec_user_agent, csv(self.settings.sec_ciks)))
         if self.settings.oge_index_url:
             sources.append(OgeDisclosures(self.client, self.settings.oge_index_url))
+        if self.settings.portfolio_white_house_enabled:
+            sources.append(WhiteHouseActions(self.client))
+        if self.settings.portfolio_truth_enabled:
+            sources.append(TrumpTruthRSS(self.client))
+        if self.settings.portfolio_truth_archive_enabled:
+            sources.append(TruthSocialArchive(self.client))
+        if self.settings.portfolio_gdelt_query:
+            sources.append(GdeltDiscovery(self.client, query=self.settings.portfolio_gdelt_query))
         for url in csv(self.settings.rss_urls):
             sources.append(RSSFeed(
                 self.client, url, trusted_hosts=OFFICIAL_HOSTS | self.pipeline.trusted_hosts,
@@ -241,4 +268,5 @@ class Runtime:
             "quota": quota, "pipeline": self.state.status(), "problems": self.problems.copy(),
             "performance": self.pipeline.quant.performance(), "recent": recent,
             "review": self.state.latest_review(), "market_data": self.pipeline.quant.source,
+            "sources": self.ingestor.health.copy(),
         }

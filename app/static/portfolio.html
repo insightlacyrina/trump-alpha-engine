@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>模拟投资组合 · Trump Alpha Engine</title>
+  <link rel="stylesheet" href="/assets/portfolio.css">
+  <script src="/assets/portfolio.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/"><span aria-hidden="true" class="brand-mark">TA</span> Trump Alpha Engine</a>
+    <nav aria-label="主导航"><a href="/">政策与市场</a><a href="/portfolio" aria-current="page">模拟投资组合</a></nav>
+    <span class="status" id="connection" role="status" data-state="idle">正在连接</span>
+  </header>
+
+  <main>
+    <header class="page-heading">
+      <div><h1>模拟投资组合</h1><p id="account-meta">等待账户启用</p></div>
+      <label class="account-select">查看方案 <select id="accounts" aria-label="查看方案" disabled><option>等待账户</option></select></label>
+    </header>
+
+    <section class="primary-grid" aria-label="净值与控制">
+      <article class="panel valuation">
+        <div class="head"><h2>人民币净资产</h2><span id="mark-status" class="muted">等待估值</span></div>
+        <div class="equity" id="equity-cny">—</div>
+        <strong class="equity-usd" id="equity-usd">—</strong>
+        <dl class="metric-grid" id="pnl-metrics"></dl>
+        <div class="valuation-meta" id="valuation-meta"><span>初始本金 ¥10,000.00</span></div>
+      </article>
+      <article class="panel control">
+        <div class="head"><h2>模拟盘控制</h2><span class="status" id="run-status" data-state="idle">等待状态</span></div>
+        <div class="actions" id="actions">
+          <button type="button" id="pause" disabled>暂停开仓</button>
+          <button type="button" id="resume" disabled hidden>恢复开仓</button>
+          <button type="button" id="cancel" disabled>撤除挂单</button>
+          <button type="button" id="flatten" class="danger" disabled>平仓</button>
+        </div>
+        <p id="controls-feedback" class="control-feedback" role="status"></p>
+        <button type="button" class="text-button" id="token-button">设置控制令牌</button>
+      </article>
+    </section>
+
+    <section class="analytics-grid" aria-label="净值走势与风险">
+      <article class="panel chart-panel">
+        <div class="head"><h2>净值走势</h2><div class="segmented" role="group" aria-label="走势图类型">
+          <button type="button" data-chart="nav_cny" aria-pressed="true">净值</button>
+          <button type="button" data-chart="drawdown" aria-pressed="false">回撤</button>
+        </div></div>
+        <figure class="chart">
+          <canvas id="equity-chart" role="img" aria-label="净值与基准对比" aria-describedby="chart-description"></canvas>
+          <p id="chart-empty" class="chart-empty">等待首笔完整估值</p>
+          <figcaption id="chart-description">数据更新后显示净值曲线。</figcaption>
+        </figure>
+        <div id="legend" class="legend"></div>
+      </article>
+
+      <article class="panel risk">
+        <div class="head"><h2>风险与敞口</h2><span class="muted">美元</span></div>
+        <dl class="metric-grid" id="risk-metrics"></dl>
+        <p id="missing-marks" class="muted"></p>
+        <details class="cost-details">
+          <summary>成本与美元损益</summary>
+          <dl class="metric-grid" id="cost-metrics"></dl>
+        </details>
+      </article>
+    </section>
+
+    <div class="section-nav" aria-label="组合数据导航">
+      <a href="#benchmarks">策略对照</a><a href="#orders">委托与成交</a><a href="#events">事件与决策</a><a href="#research">量化研究</a><a href="#health">运行状态</a>
+    </div>
+
+    <section class="panel table-panel" id="benchmarks">
+      <div class="head"><h2>策略与基准对照</h2><span class="muted">人民币总回报</span></div>
+      <div class="table-wrap" tabindex="0" aria-label="策略与基准对照表"><table>
+        <thead><tr><th scope="col">方案</th><th scope="col">净值</th><th scope="col">累计</th><th scope="col">今日</th><th scope="col">相对 SPY</th><th scope="col">最大回撤</th><th scope="col">Sharpe</th><th scope="col">Sortino</th><th scope="col">胜率</th><th scope="col">盈亏比</th><th scope="col">平均 / 峰值杠杆</th><th scope="col">成交</th></tr></thead>
+        <tbody id="benchmark-rows"></tbody>
+      </table></div>
+    </section>
+
+    <section class="panel table-panel execution" id="orders">
+      <div class="head"><h2>持仓、委托与成交</h2><div role="group" class="segmented" aria-label="选择交易记录类型">
+        <button type="button" data-book="positions" aria-pressed="true">持仓</button>
+        <button type="button" data-book="orders" aria-pressed="false">委托</button>
+        <button type="button" data-book="fills" aria-pressed="false">成交</button>
+      </div></div>
+      <div class="table-wrap" tabindex="0" aria-label="交易记录表"><table>
+        <thead id="book-columns"></thead><tbody id="book-rows"></tbody>
+      </table></div>
+    </section>
+
+    <section class="details-grid" id="events" aria-label="事件与决策">
+      <article class="panel records">
+        <div class="head"><h2>事件</h2><span id="event-count" class="muted"></span></div>
+        <div id="event-records"></div>
+      </article>
+      <article class="panel records">
+        <div class="head"><h2>决策与证据</h2><span id="decision-count" class="muted"></span></div>
+        <div id="decision-records"></div>
+      </article>
+    </section>
+
+    <section class="details-grid" id="research" aria-label="量化研究">
+      <article class="panel records">
+        <div class="head"><h2>预测概率校准</h2><span class="muted">前瞻模拟</span></div>
+        <dl class="metric-grid" id="research-calibration"></dl>
+        <figure class="chart calibration-chart" id="calibration-figure" hidden>
+          <canvas id="calibration-chart" role="img" aria-label="预测概率与实际发生频率"></canvas>
+          <figcaption>横轴为预测概率，纵轴为实际发生频率。点表示已成熟样本分箱。</figcaption>
+        </figure>
+        <p class="muted" id="calibration-status">等待符合截止时间的真实标签。</p>
+      </article>
+      <article class="panel records">
+        <div class="head"><h2>研究与策略版本</h2><span class="muted">模拟盘</span></div>
+        <dl class="metric-grid" id="research-metrics"></dl>
+        <div id="research-experiments"></div>
+      </article>
+    </section>
+
+    <section class="panel runtime" id="health">
+      <div class="head"><h2>运行状态</h2><span id="version" class="muted"></span></div>
+      <dl class="metric-grid" id="runtime-metrics"></dl>
+      <div id="runtime-issues" class="runtime-issues"></div>
+    </section>
+  </main>
+
+  <dialog id="control-dialog">
+    <form method="dialog">
+      <h2 id="dialog-title"></h2><p id="dialog-description"></p>
+      <label id="token-field" hidden>Bearer 令牌
+        <input id="token" type="password" autocomplete="off" autocapitalize="none" spellcheck="false">
+      </label>
+      <div class="dialog-actions"><button value="cancel">返回</button><button value="accept" id="dialog-accept" class="emphasis">确认</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

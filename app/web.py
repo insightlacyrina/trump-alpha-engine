@@ -10,6 +10,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
+from app.portfolio_web import router as portfolio_router
+from app.research_web import router as research_router
 from app.runtime import runtime
 from common.config import Settings
 from common.models import RawEvent
@@ -36,17 +38,40 @@ async def bounded_body(request: Request, limit: int = 96 * 1024) -> bytes:
     return bytes(body)
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, *, portfolio_only: bool = False) -> FastAPI:
     settings = settings or Settings()
 
     @asynccontextmanager
     async def lifespan(api: FastAPI):
+        if portfolio_only:
+            from app.portfolio_runtime import portfolio_runtime
+
+            async with portfolio_runtime(settings) as portfolio:
+                api.state.portfolio = portfolio
+                yield
+            return
         async with runtime(settings) as runner:
             api.state.runner = runner
             yield
 
-    app = FastAPI(title="Trump Alpha Engine", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Trump Alpha Engine", version="0.2.0", lifespan=lifespan)
     app.mount("/assets", StaticFiles(directory=STATIC), name="assets")
+    app.state.settings = settings
+    app.include_router(portfolio_router)
+    app.include_router(research_router)
+
+    if portfolio_only:
+        @app.get("/", include_in_schema=False)
+        async def portfolio_index() -> FileResponse:
+            return FileResponse(STATIC / "portfolio.html")
+
+        @app.get("/api/health")
+        async def isolated_health(request: Request) -> dict:
+            portfolio = request.app.state.portfolio
+            return {"status": "degraded" if portfolio.health else "ready", "bus": settings.bus_backend,
+                    "portfolio_tasks": sum(not task.done() for task in portfolio.tasks),
+                    "portfolio_problems": portfolio.health.copy()}
+        return app
 
     @app.get("/", include_in_schema=False)
     async def home() -> FileResponse:
@@ -55,8 +80,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/health")
     async def health(request: Request) -> dict:
         runner = request.app.state.runner
+        portfolio = runner.portfolio
         return {"status": "degraded" if runner.problems else "ready", "bus": settings.bus_backend,
-                "active_tasks": sum(not task.done() for task in runner.tasks), "problems": runner.problems.copy()}
+                "active_tasks": sum(not task.done() for task in runner.tasks), "problems": runner.problems.copy(),
+                "portfolio_tasks": sum(not task.done() for task in portfolio.tasks) if portfolio else 0,
+                "portfolio_problems": portfolio.health.copy() if portfolio else {}}
 
     @app.get("/api/dashboard")
     async def dashboard(request: Request) -> dict:

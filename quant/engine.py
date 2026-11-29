@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import logging
 import math
-from collections.abc import Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -45,6 +45,7 @@ class QuantEngine:
         self.clock = clock or SessionClock()
         self.batch_size = batch_size
         self.quote_source = quote_source
+        self.study_observer: Callable[[dict, dict[str, tuple[datetime, float]], datetime], Awaitable[None]] | None = None
         self._observe_lock = asyncio.Lock()
 
     @property
@@ -327,13 +328,16 @@ class QuantEngine:
             job["ticker"], job["benchmark"], baseline, min(now, max(ready.values()) + BAR_SIZE)
         )
         results = {}
+        observed = {}
         for horizon, timestamp in ready.items():
             exit_at = self._exit(pairs, timestamp)
             if baseline in pairs and exit_at is not None:
-                results[f"car_{horizon}"] = accumulated_abnormal_return(
-                    [pair for stamp, pair in pairs.items() if stamp <= exit_at]
-                )
+                car = accumulated_abnormal_return([pair for stamp, pair in pairs.items() if stamp <= exit_at])
+                if not math.isfinite(car):
+                    continue
+                results[f"car_{horizon}"] = car
                 results[f"available_{horizon}"] = now
+                observed[horizon] = (exit_at, car)
                 done_horizons.add(horizon)
             elif now > timestamp + EXIT_GRACE:
                 done_horizons.add(horizon)
@@ -348,6 +352,8 @@ class QuantEngine:
                 available_at=now,
                 **results,
             )
+            if self.study_observer is not None:
+                await self.study_observer(job, observed, max(now, datetime.now(UTC)))
         remaining = set(HORIZONS) - done_horizons
         check_after = min((max(due[key], now + RETRY) for key in remaining), default=now)
         self.store.put_study_job(

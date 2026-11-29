@@ -65,3 +65,14 @@ async def test_funnel_dedup_is_replay_stable_and_accepts_binding_policy(tmp_path
 def test_oge_extracts_only_explicit_symbols_in_transaction_text():
     rows = disclosed_tickers("John (ABC)\n| Share in Acme (ACME) | Purchase |\nTrading symbol: MSFT")
     assert [row["ticker"] for row in rows] == ["ACME", "MSFT"]
+
+
+async def test_historical_indexing_skips_local_generation(tmp_path):
+    class UnexpectedGeneration:
+        async def complete(self, *_):
+            raise AssertionError("Indexing historical material invoked generation")
+
+    funnel = Funnel(tmp_path / "backfill.sqlite3", local=UnexpectedGeneration())
+    disposition = await funnel.assess(event("backfill"), allow_local_reasoning=False)
+    assert disposition.signal is not None
+    assert disposition.signal.backend == "rules"

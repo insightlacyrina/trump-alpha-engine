@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
@@ -67,6 +68,7 @@ class Ingestor:
     def __init__(self, bus: Publisher, cursors: CursorStore):
         self.bus = bus
         self.cursors = cursors
+        self.health: dict[str, dict] = {}
 
     async def publish(self, event: RawEvent) -> None:
         await self.bus.publish(event.topic, event.id, event.model_dump(mode="json"))
@@ -92,11 +94,15 @@ class Ingestor:
         failures = 0
         while True:
             try:
-                await self.poll(plugin)
+                count = await self.poll(plugin)
+                self.health[plugin.name] = {"status": "ready", "last_success_at": datetime.now(UTC).isoformat(),
+                                            "last_batch_count": count}
                 failures = 0
                 delay = plugin.interval
             except Exception as error:  # noqa: BLE001
                 failures += 1
+                self.health[plugin.name] = {**self.health.get(plugin.name, {}), "status": "retrying",
+                                            "error": type(error).__name__, "attempts": failures}
                 delay = min(1800, max(plugin.interval, 2 ** min(failures, 10)))
                 if isinstance(error, httpx.HTTPStatusError):
                     retry_after = error.response.headers.get("Retry-After", "")

@@ -1,4 +1,6 @@
+from decimal import Decimal
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -40,6 +42,53 @@ class Settings(BaseSettings):
     webhook_secret: SecretStr = SecretStr("")
     alpaca_api_key: SecretStr = SecretStr("")
     alpaca_api_secret: SecretStr = SecretStr("")
+    portfolio_enabled: bool = True
+    portfolio_strategy_version: str = Field("v02", pattern=r"^[a-zA-Z0-9_.-]{1,32}$")
+    portfolio_mode: Literal["aggressive", "conservative"] = "aggressive"
+    portfolio_feed: Literal["iex", "sip"] = "iex"
+    portfolio_synthetic_enabled: bool = False
+    portfolio_paper_enabled: bool = False
+    portfolio_paper_key: SecretStr = SecretStr("")
+    portfolio_paper_secret: SecretStr = SecretStr("")
+    portfolio_control_token: SecretStr = SecretStr("")
+    portfolio_max_quote_age_seconds: int = Field(5, gt=0, le=60)
+    portfolio_max_event_age_seconds: int = Field(900, ge=30, le=7200)
+    portfolio_intraday_leverage: Decimal = Field(Decimal(4), ge=1, le=4)
+    portfolio_overnight_leverage: Decimal = Field(Decimal(2), ge=1, le=2)
+    portfolio_leverage_enabled: bool = True
+    portfolio_allow_shorts: bool = True
+    portfolio_allow_fractional: bool = True
+    portfolio_block_chase_risk: bool = True
+    portfolio_close_assessment_minutes: int = Field(30, ge=1, le=120)
+    portfolio_close_restrict_minutes: int = Field(15, ge=1, le=120)
+    portfolio_close_reduce_minutes: int = Field(5, ge=1, le=120)
+    portfolio_maintenance_buffer: Decimal = Field(Decimal(".05"), ge=0, le=1)
+    portfolio_max_positions: int = Field(15, ge=1, le=100)
+    portfolio_min_cash_fraction: Decimal = Field(Decimal(0), ge=0, le=1)
+    portfolio_trailing_stop_fraction: Decimal = Field(Decimal(0), ge=0, lt=1)
+    portfolio_benchmark_circuit_fraction: Decimal = Field(Decimal(0), ge=0, lt=1)
+    portfolio_benchmark_window_seconds: int = Field(60, ge=1, le=300)
+    portfolio_max_spread_fraction: Decimal = Field(Decimal(".015"), gt=0, le=1)
+    portfolio_symbol_initial_margin: dict[str, Decimal] = Field(default_factory=dict)
+    portfolio_symbol_maintenance_margin: dict[str, Decimal] = Field(default_factory=dict)
+    portfolio_symbol_limit: Decimal = Field(Decimal("0.50"), gt=0, le=10)
+    portfolio_sector_limit: Decimal = Field(Decimal("0.80"), gt=0, le=10)
+    portfolio_maintenance_ratio: Decimal = Field(Decimal("0.25"), gt=0, le=1)
+    portfolio_drawdown_limit: Decimal = Field(Decimal("0.35"), ge=0, le=1)
+    portfolio_max_order_quantity: Decimal = Field(Decimal(10000), gt=0, le=1000000)
+    portfolio_base_size: Decimal = Field(Decimal("0.10"), gt=0, le=1)
+    portfolio_slippage_bps: Decimal = Field(Decimal(2), ge=0, le=100)
+    portfolio_commission_per_share: Decimal = Field(Decimal("0.005"), ge=0, le=10)
+    portfolio_margin_apr: Decimal = Field(Decimal("0.08"), ge=0, le=1)
+    portfolio_borrow_apr: Decimal = Field(Decimal("0.04"), ge=0, le=2)
+    portfolio_intraday_financing: bool = True
+    portfolio_margin_apr_tiers: dict[Decimal, Decimal] = Field(default_factory=dict)
+    portfolio_symbol_borrow_apr: dict[str, Decimal] = Field(default_factory=dict)
+    portfolio_execution_delay_ms: int = Field(400, ge=0, le=60000)
+    portfolio_truth_enabled: bool = True
+    portfolio_white_house_enabled: bool = True
+    portfolio_truth_archive_enabled: bool = False
+    portfolio_gdelt_query: str = ""
     telegram_bot_token: SecretStr = SecretStr("")
     telegram_chat_id: str = ""
     feishu_webhook: SecretStr = SecretStr("")

@@ -2,3 +2,5 @@ include .env.example
 include Makefile
 include docker-compose.yml
 include uv.lock
+recursive-include deploy *.py *.service
+recursive-include docs *.md

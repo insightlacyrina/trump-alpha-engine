@@ -122,6 +122,8 @@ class VectorHistory:
         payload = dict(metadata or {})
         timestamp = payload.get("occurred_at") or payload.get("published_at") or datetime.now(UTC)
         payload.update(event_id=event_id, text=text, _event_time=_timestamp(timestamp))
+        if payload.get("available_at"):
+            payload["_known_time"] = _timestamp(payload["available_at"])
         for field, value in payload.items():
             if isinstance(value, datetime):
                 payload[field] = value.isoformat()
@@ -140,6 +142,7 @@ class VectorHistory:
         limit: int = 3,
         *,
         as_of: datetime | str | None = None,
+        known_at: datetime | str | None = None,
         exclude_event_id: str | None = None,
         public_only: bool = False,
     ) -> list[dict]:
@@ -152,6 +155,8 @@ class VectorHistory:
             mandatory.append(
                 models.FieldCondition(key="_event_time", range=models.Range(lt=_timestamp(as_of)))
             )
+        if known_at is not None:
+            mandatory.append(models.FieldCondition(key="_known_time", range=models.Range(lte=_timestamp(known_at))))
         if public_only:
             mandatory.append(
                 models.FieldCondition(key="public_verified", match=models.MatchValue(value=True))
@@ -188,7 +193,7 @@ class VectorHistory:
                 )
         return [
             {
-                **{key: value for key, value in (point.payload or {}).items() if key != "_event_time"},
+                **{key: value for key, value in (point.payload or {}).items() if key not in {"_event_time", "_known_time"}},
                 "score": point.score,
             }
             for point in result.points

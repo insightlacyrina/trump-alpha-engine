@@ -16,20 +16,21 @@ def event(index, **changes):
     return RawEvent(**{**fields, **changes})
 
 
-def test_admission_preserves_hard_ratio_and_uses_priority_then_score(tmp_path):
+def test_admission_preserves_hard_ratio_and_ranks_research_value(tmp_path):
     state = State(tmp_path / "workflow.sqlite3")
     try:
         for index in range(40):
             value = event(index)
             state.accept(value, NOW)
             if index < 6:
-                data = {"priority": "P0" if index % 2 == 0 else "P1", "score": index}
+                data = {"priority": "P0" if index % 2 == 0 else "P1", "score": 5 - index,
+                        "inference_value": {"value_of_information": index / 5}}
                 state.screen(value, data, NOW, 1, eligible=index != 4)
             else:
                 state.finish(value.id, NOW, {}, countable=True)
         state.admit(NOW + timedelta(seconds=2), 5)
         rows = state.pending("analysis", NOW + timedelta(seconds=2))
-        assert [row["id"] for row in rows if row["admitted"]] == ["0", "2"]
+        assert [row["id"] for row in rows if row["admitted"]] == ["3", "5"]
         assert state.claim_cloud_attempt("0")
         assert not state.claim_cloud_attempt("0")
     finally:

@@ -25,31 +25,39 @@ class Message:
     topic: str
     payload: str
     position: ConsumerRecord | int
+    key: str | None = None
 
 
 class KafkaBus:
-    def __init__(self, bootstrap: str) -> None:
+    def __init__(self, bootstrap: str, *, topics: tuple[str, ...] = RAW_TOPICS,
+                 group: str = "trump-alpha-engine-v1", read_only: bool = False) -> None:
         self.bootstrap = bootstrap
+        self.topics = topics
+        self.group = group
+        self.read_only = read_only
         self.producer: AIOKafkaProducer | None = None
         self.consumer: AIOKafkaConsumer | None = None
 
     @asynccontextmanager
     async def start(self) -> AsyncIterator[KafkaBus]:
-        self.producer = AIOKafkaProducer(
-            bootstrap_servers=self.bootstrap, enable_idempotence=True, max_request_size=10 * 1024**2,
-        )
+        if not self.read_only:
+            self.producer = AIOKafkaProducer(
+                bootstrap_servers=self.bootstrap, enable_idempotence=True, max_request_size=10 * 1024**2,
+            )
         self.consumer = AIOKafkaConsumer(
-            *RAW_TOPICS, bootstrap_servers=self.bootstrap, group_id="trump-alpha-engine-v1",
+            *self.topics, bootstrap_servers=self.bootstrap, group_id=self.group,
             enable_auto_commit=False, auto_offset_reset="earliest", max_poll_records=32,
             max_partition_fetch_bytes=10 * 1024**2,
         )
         try:
-            await self.producer.start()
+            if self.producer:
+                await self.producer.start()
             await self.consumer.start()
             yield self
         finally:
             await self.consumer.stop()
-            await self.producer.stop()
+            if self.producer:
+                await self.producer.stop()
 
     async def publish(self, topic: str, key: str, payload: dict) -> None:
         if not self.producer or topic not in TOPICS:
@@ -60,7 +68,8 @@ class KafkaBus:
         assert self.consumer
         async for item in self.consumer:
             identity = f"{item.topic}:{item.partition}:{item.offset}"
-            yield Message(identity, item.topic, (item.value or b"").decode(errors="replace"), item)
+            key = item.key.decode(errors="replace") if item.key else None
+            yield Message(identity, item.topic, (item.value or b"").decode(errors="replace"), item, key)
 
     async def acknowledge(self, message: Message) -> None:
         assert self.consumer and isinstance(message.position, ConsumerRecord)
@@ -71,9 +80,10 @@ class KafkaBus:
 class SQLiteBus:
     """Durable standalone broker with the same topic and acknowledgement interfaces."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, topics: tuple[str, ...] = RAW_TOPICS) -> None:
         import sqlite3
 
+        self.topics = topics
         self.db = sqlite3.connect(path)
         self.db.execute("PRAGMA journal_mode = WAL")
         self.db.execute("""
@@ -105,11 +115,12 @@ class SQLiteBus:
             await asyncio.sleep(0.2)
 
     def unread(self) -> list[Message]:
-        rows = self.db.execute("""
-            SELECT seq,topic,payload FROM bus
-            WHERE ack=0 AND topic IN ('raw.social','raw.policy','raw.sec','raw.media') ORDER BY seq LIMIT 32
-        """).fetchall()
-        return [Message(f"sqlite:{seq}", topic, raw, seq) for seq, topic, raw in rows]
+        marks = ",".join("?" for _ in self.topics)
+        rows = self.db.execute(
+            f"SELECT seq,topic,payload,key FROM bus WHERE ack=0 AND topic IN ({marks}) ORDER BY seq LIMIT 32",
+            self.topics,
+        ).fetchall()
+        return [Message(f"sqlite:{seq}", topic, raw, seq, key) for seq, topic, raw, key in rows]
 
     async def acknowledge(self, message: Message) -> None:
         with self.db:
