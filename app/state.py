@@ -160,6 +160,25 @@ class State:
         return [{"id": row["id"], "latency_seconds": row["latency_seconds"], **json.loads(row["result"])}
                 for row in rows]
 
+    def graph_pulse_events(self, limit: int = 32) -> list[sqlite3.Row]:
+        # Completed proposals remain in events after delivery removes them from the outbox.
+        return self.db.execute("""
+            SELECT raw, parsed, screen, result, completed-created AS latency_seconds FROM events
+            WHERE status IN ('screened', 'analysis', 'done') AND (
+                (json_extract(raw, '$.topic') = 'raw.policy' AND
+                 (screen IS NOT NULL OR json_extract(result, '$.kind') = 'indexed'))
+                OR json_type(result, '$.strategy') = 'object'
+            )
+            ORDER BY julianday(json_extract(raw, '$.published_at')) DESC, created DESC, id LIMIT ?
+        """, (limit,)).fetchall()
+
+    def graph_pulse_trigger_rate(self, since: datetime) -> float | None:
+        total, triggered = self.db.execute("""
+            SELECT count(*), count(*) FILTER (WHERE json_array_length(result, '$.strategy.trades') > 0)
+            FROM events WHERE status = 'done' AND countable = 1 AND completed >= ?
+        """, (since.timestamp(),)).fetchone()
+        return 100 * triggered / total if total else None
+
     def status(self) -> dict:
         counts = dict(self.db.execute("SELECT status,COUNT(*) FROM events GROUP BY status").fetchall())
         pending_alerts = self.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]

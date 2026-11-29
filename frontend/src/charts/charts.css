@@ -1,0 +1,40 @@
+.arch-canvas-wrap {
+  position: relative;
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding: 4px 0 12px;
+}
+
+canvas.arch-3d {
+  width: 100%;
+  min-width: 0;
+  max-width: 960px;
+  height: clamp(245px, 48vw, 360px);
+  display: block;
+  cursor: crosshair;
+}
+
+.arch-canvas-actions,
+.arch-canvas-action {
+  position: absolute;
+  pointer-events: none;
+}
+
+.arch-canvas-actions { inset: 0; }
+
+.arch-canvas-action {
+  min-width: 1px;
+  min-height: 1px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  opacity: 0;
+}
+
+.arch-canvas-action:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 4px;
+  opacity: 1;
+}

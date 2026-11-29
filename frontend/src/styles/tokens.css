@@ -1,0 +1,79 @@
+:root, [data-theme="paper"] {
+  --bg: #F5F4ED;
+  --surface: #FBFBF7;
+  --surface-subtle: #EEEDE4;
+  --ink: #121316;
+  --ink-2: #2F333B;
+  --mute: #5D636E;
+  --hair: #DBD9CE;
+  --hair-strong: #B9B6A8;
+  --accent: #1B365D;
+  --accent-soft: rgba(27, 54, 93, 0.08);
+  --accent-line: rgba(27, 54, 93, 0.44);
+  --danger: #9E2A2B;
+  --danger-soft: rgba(158, 42, 43, 0.08);
+  --spotlight: rgba(27, 54, 93, 0.34);
+  --spine-bg: #EEECE3;
+  --arch-grid: #D5D2C5;
+  --arch-grid-bold: #B6B2A2;
+  --arch-plinth: #ECEAE0;
+  --arch-top: #262930;
+  --arch-left: #17191E;
+  --arch-right: #393E47;
+  --arch-accent-top: #294F87;
+  --arch-accent-left: #1B365D;
+  --arch-accent-right: #11233D;
+  --arch-wire: #16181D;
+  --arch-wire-fill: rgba(245, 244, 237, 0.72);
+  --arch-shadow: rgba(18, 19, 22, 0.08);
+  --arch-canyon: rgba(27, 54, 93, 0.14);
+}
+
+[data-theme="obsidian"] {
+  --bg: #0F1011;
+  --surface: #151719;
+  --surface-subtle: #1B1D20;
+  --ink: #F2F3F5;
+  --ink-2: #C7CBD1;
+  --mute: #8A919C;
+  --hair: #26292E;
+  --hair-strong: #3E434B;
+  --accent: #7EA8D9;
+  --accent-soft: rgba(126, 168, 217, 0.12);
+  --accent-line: rgba(126, 168, 217, 0.45);
+  --danger: #E0635A;
+  --danger-soft: rgba(224, 99, 90, 0.12);
+  --spotlight: rgba(126, 168, 217, 0.48);
+  --spine-bg: #141618;
+  --arch-grid: #24272D;
+  --arch-grid-bold: #3A3F48;
+  --arch-plinth: #141619;
+  --arch-top: #E6E9EE;
+  --arch-left: #B8BFC9;
+  --arch-right: #8A929E;
+  --arch-accent-top: #9BC0EB;
+  --arch-accent-left: #7EA8D9;
+  --arch-accent-right: #5278A6;
+  --arch-wire: #D9DDE3;
+  --arch-wire-fill: rgba(15, 16, 17, 0.62);
+  --arch-shadow: rgba(0, 0, 0, 0.42);
+  --arch-canyon: rgba(126, 168, 217, 0.16);
+}
+
+:root {
+  --font-serif: "Instrument Serif", "Noto Serif SC", Georgia, serif;
+  --font-sans: "Inter", "Noto Sans SC", -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, monospace;
+  --radius: 0px;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-deep-reveal: cubic-bezier(0.16, 1, 0.3, 1);
+  --spring-critical: cubic-bezier(0.2, 0.9, 0.25, 1);
+}
+
+html {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  text-autospace: normal;
+  text-spacing-trim: space-all;
+}

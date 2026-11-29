@@ -406,6 +406,20 @@ class MarketStore:
             _OBSERVATION_DATES,
         )
 
+    def graph_pulse_metrics(self, as_of: datetime, since: datetime) -> tuple[int, float | None]:
+        cutoff = _db_time(as_of)
+        metrics = self._rows("""
+            WITH marks AS (
+                SELECT try_cast(json_extract(o.payload, '$.gross_return') AS DOUBLE) AS gross_return
+                FROM paper_observations o JOIN paper_signals s USING (signal_id)
+                WHERE o.observed_at BETWEEN ? AND ? AND json_extract_string(s.payload, '$.horizon') = o.horizon
+            )
+            SELECT (SELECT count(*) FROM paper_signals WHERE NOT done AND issued_at <= ?) AS pending,
+                   avg(CASE WHEN gross_return > 0 THEN 100.0 ELSE 0.0 END) AS win_rate
+            FROM marks WHERE isfinite(gross_return)
+        """, [_db_time(since), cutoff, cutoff])[0]
+        return metrics["pending"], metrics["win_rate"]
+
     def list_pending_paper(self, now: datetime | str, limit: int = 100) -> list[dict]:
         rows = self._rows(
             """

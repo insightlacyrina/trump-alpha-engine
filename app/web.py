@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import hmac
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
+from app.graph_pulse_web import router as graph_pulse_router
 from app.portfolio_web import router as portfolio_router
 from app.research_web import router as research_router
 from app.runtime import runtime
@@ -17,6 +20,7 @@ from common.config import Settings
 from common.models import RawEvent
 
 STATIC = Path(__file__).parent / "static"
+LOGGER = logging.getLogger(__name__)
 
 
 class WebhookNews(BaseModel):
@@ -55,16 +59,76 @@ def create_app(settings: Settings | None = None, *, portfolio_only: bool = False
             yield
 
     app = FastAPI(title="Trump Alpha Engine", version="0.2.0", lifespan=lifespan)
+    frontend = STATIC / "dist"
+    frontend_assets = StaticFiles(directory=frontend / "assets", check_dir=False)
+
+    @app.api_route("/assets/assets/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    async def frontend_file(request: Request, path: str) -> Response:
+        return await frontend_assets.get_response(path, request.scope)
+
     app.mount("/assets", StaticFiles(directory=STATIC), name="assets")
     app.state.settings = settings
     app.include_router(portfolio_router)
     app.include_router(research_router)
+    app.include_router(graph_pulse_router)
+
+    @app.get("/legacy", include_in_schema=False)
+    async def legacy_home() -> FileResponse:
+        return FileResponse(STATIC / ("portfolio.html" if portfolio_only else "index.html"))
+
+    @app.get("/legacy/portfolio", include_in_schema=False)
+    async def legacy_portfolio() -> FileResponse:
+        return FileResponse(STATIC / "portfolio.html")
+
+    @app.get("/", include_in_schema=False, response_model=None)
+    async def home() -> FileResponse | RedirectResponse:
+        if not (frontend / "index.html").is_file():
+            return await legacy_home()
+        if portfolio_only:
+            return RedirectResponse("/portfolio")
+        return await frontend_view()
+
+    @app.get("/portfolio", include_in_schema=False)
+    async def portfolio_home() -> FileResponse:
+        if not (frontend / "index.html").is_file():
+            return await legacy_portfolio()
+        return await frontend_view()
+
+    @app.get("/lab", include_in_schema=False)
+    @app.get("/settings", include_in_schema=False)
+    async def frontend_view() -> FileResponse:
+        index = frontend / "index.html"
+        if not index.is_file():
+            raise HTTPException(503, "Build the dashboard with `make frontend`")
+        return FileResponse(index, headers={"Cache-Control": "no-cache"})
+
+    @app.get("/api/settings/status")
+    async def settings_status(request: Request) -> dict:
+        runner = getattr(request.app.state, "runner", None)
+        graph = {"status": "unavailable", "nodes": None, "edges": None}
+        if runner is not None:
+            try:
+                policy_graph = runner.pipeline.graph
+                nodes = await asyncio.to_thread(policy_graph.query, "MATCH (n) RETURN count(n) AS total")
+                edges = await asyncio.to_thread(policy_graph.query, "MATCH ()-[e]->() RETURN count(e) AS total")
+                graph = {"status": "ready", "nodes": nodes[0]["total"], "edges": edges[0]["total"]}
+            except RuntimeError:
+                LOGGER.warning("Kuzu status unavailable", exc_info=True)
+        return {
+            "mode": "portfolio_only" if portfolio_only else "full",
+            "bus_backend": settings.bus_backend,
+            "portfolio_enabled": portfolio_only or settings.portfolio_enabled,
+            "control_token_required": bool(settings.portfolio_control_token.get_secret_value()),
+            "risk": {
+                "intraday_leverage": float(settings.portfolio_intraday_leverage)
+                if settings.portfolio_leverage_enabled else 1,
+                "overnight_leverage": float(settings.portfolio_overnight_leverage)
+                if settings.portfolio_leverage_enabled else 1,
+            },
+            "graph": graph,
+        }
 
     if portfolio_only:
-        @app.get("/", include_in_schema=False)
-        async def portfolio_index() -> FileResponse:
-            return FileResponse(STATIC / "portfolio.html")
-
         @app.get("/api/health")
         async def isolated_health(request: Request) -> dict:
             portfolio = request.app.state.portfolio
@@ -72,10 +136,6 @@ def create_app(settings: Settings | None = None, *, portfolio_only: bool = False
                     "portfolio_tasks": sum(not task.done() for task in portfolio.tasks),
                     "portfolio_problems": portfolio.health.copy()}
         return app
-
-    @app.get("/", include_in_schema=False)
-    async def home() -> FileResponse:
-        return FileResponse(STATIC / "index.html")
 
     @app.get("/api/health")
     async def health(request: Request) -> dict:

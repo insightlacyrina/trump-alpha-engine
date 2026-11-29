@@ -1,15 +1,20 @@
 UV ?= $(shell command -v uv 2>/dev/null || printf .bootstrap/bin/uv)
 PY ?= .venv/bin/python
+NPM ?= npm
 COMPOSE ?= $(shell docker compose version >/dev/null 2>&1 && printf 'docker compose' || printf docker-compose)
 ALPHA_COLIMA_SOCK := $(HOME)/.colima/trump-alpha/docker.sock
 ALPHA_DOCKER_HOST ?= $(if $(wildcard $(ALPHA_COLIMA_SOCK)),unix://$(ALPHA_COLIMA_SOCK),$(DOCKER_HOST))
 PORT ?= 8792
 LAUNCHD_ARGS ?=
 
-.PHONY: install models doctor infra up down ps run standalone test smoke dry-run
+.PHONY: install frontend models doctor infra up down ps run standalone test smoke dry-run
 
-install:
+install: frontend
 	$(UV) sync --locked --python 3.13 --extra dev --extra local --extra media
+
+frontend:
+	$(NPM) --prefix frontend ci
+	$(NPM) --prefix frontend run build
 
 models:
 	$(PY) -m common.model_assets
@@ -55,5 +60,5 @@ portfolio-replay:
 launchd-install:
 	$(PY) deploy/macos.py --port $(PORT) $(LAUNCHD_ARGS)
 
-launchd-stage:
+launchd-stage: frontend
 	$(PY) deploy/stage_macos.py --uv $(UV) --port $(PORT) $(LAUNCHD_ARGS)

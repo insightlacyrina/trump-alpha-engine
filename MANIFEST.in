@@ -4,3 +4,5 @@ include docker-compose.yml
 include uv.lock
 recursive-include deploy *.py *.service
 recursive-include docs *.md
+include frontend/index.html frontend/package.json frontend/package-lock.json frontend/tsconfig.json frontend/vite.config.ts
+recursive-include frontend/src *.css *.ts *.tsx

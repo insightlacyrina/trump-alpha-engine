@@ -44,7 +44,7 @@ def statistics(marks, fills, initial_equity: Decimal, *, initial_cny: Decimal, c
         peak = max(peak, equity)
         low = min(ZERO, equity / peak - 1) if peak else ZERO
         drawdown = min(drawdown, low)
-        curve.append({"at": timestamp, "nav_cny": equity, "drawdown": low})
+        curve.append({"at": timestamp, "nav_cny": equity, "nav_usd": equity_usd, "drawdown": low})
     returns = []
     start = initial_cny
     for equity in daily.values():

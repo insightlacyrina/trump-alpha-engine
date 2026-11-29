@@ -7,14 +7,24 @@
 本机实测档位为 C：Apple M1，8 核 CPU，8 核集成 GPU，8 GiB 统一内存。使用 Python 3.13、按需启动的 Qwen2.5 1.5B Q4_K_M、CPU INT8 FinBERT 和 BGE。PyMuPDF 负责 PDF 文本及表格提取，Faster-Whisper worker 仅处理高优先级音视频。Redpanda 单节点，Kuzu 与 DuckDB 为内嵌库。
 
 ```sh
-make install              # uv 按 uv.lock 安装 Python 依赖
+make install              # 安装 Python 和 Node.js 依赖并构建前端
 make models               # 下载固定版本模型，校验 ONNX 和 GGUF 权重 SHA-256
 make doctor               # 检查硬件、llama.cpp 和本地模型
 cp -n .env.example .env   # 按需填入源配置与凭证
 make up                  # 启动 Redpanda、Redis、Qdrant，然后运行主进程
 ```
 
-政策事件和组合净值使用同一个 FastAPI 服务。 [政策与市场](http://127.0.0.1:8792/) · [模拟投资组合](http://127.0.0.1:8792/portfolio) · [v0.2 部署与研究手册](docs/v02.md)退出前台主进程使用 Ctrl-C，停止容器用 `make down`，数据卷保留。 `make infra` 只启动中间件，`make run` 只启动主进程。Docker Desktop 或支持 Docker API 的 Linux VM 均可。当前 Mac 可使用独立 Colima profile `trump-alpha`。Docker 不可用时，`make standalone` 启动持久 SQLite 总线和嵌入式 Qdrant，沿用业务和 API 接口。
+FastAPI 在同一端口服务四个视图。[政策传导中枢](http://127.0.0.1:8792/) · [组合与双币归因](http://127.0.0.1:8792/portfolio) · [证据链与实验室](http://127.0.0.1:8792/lab) · [设置与风控](http://127.0.0.1:8792/settings)。
+
+使用 Ctrl-C 退出前台进程，使用 `make down` 停止中间件并保留数据卷。`make infra` 只启动中间件，`make run` 只启动主进程。Docker Desktop 或支持 Docker API 的 Linux VM 均可。本机可使用独立 Colima 配置 `trump-alpha`。Docker 不可用时，`make standalone` 启动持久 SQLite 总线和嵌入式 Qdrant。参见 [v0.2 部署与研究手册](docs/v02.md)。
+
+## 界面开发
+
+- 安装 Node.js 后运行 `make frontend`，将 React 构建写入 `app/static/dist/`。`make install` 和 `make launchd-stage` 会先构建前端。
+- 启动 FastAPI 后，可用 [预览模式](http://127.0.0.1:8792/?demo=1) 查看设计包中的样例。四条路由均支持 `?demo=1`，预览里的模拟盘控件只更新当前页面状态。
+- 日常界面从 `GET /api/graph/pulse`、模拟盘和实验接口读取数据。尚未入库的指标显示为 `—`。`GET /api/graph/pulse?demo=1` 可单独查看接口样例。
+- 旧版的事件监控和完整模拟账本仍可从 [政策与市场](http://127.0.0.1:8792/legacy) 与 [详细模拟盘](http://127.0.0.1:8792/legacy/portfolio) 打开。
+- 使用 `npm --prefix frontend run dev` 热更新页面，Vite 将 API 请求代理到本地 FastAPI 的 8792 端口。
 
 ## 一条事件如何运行
 

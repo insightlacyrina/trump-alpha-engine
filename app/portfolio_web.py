@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 
 from portfolio.service import PortfolioService
 
@@ -46,13 +46,6 @@ def control_access(request: Request, portfolio: PortfolioService) -> None:
         remote = request.client.host if request.client else ""
         if not (loopback(remote) and loopback(request.url.hostname or "")):
             raise HTTPException(status_code=403, detail="portfolio_control_requires_loopback_or_token")
-
-
-@router.get("/portfolio", include_in_schema=False)
-async def portfolio_home() -> FileResponse:
-    from app.web import STATIC
-
-    return FileResponse(STATIC / "portfolio.html")
 
 
 def snapshot(portfolio: PortfolioService) -> dict:

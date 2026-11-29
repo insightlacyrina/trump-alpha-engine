@@ -41,7 +41,7 @@ trump-alpha-engine = "app.cli:main"
 include = ["app*", "common*", "funnel*", "ingestion*", "llm_router*", "parsers*", "portfolio*", "quant*", "research*", "storage*"]
 
 [tool.setuptools.package-data]
-app = ["static/*", "fixtures/*"]
+app = ["static/*", "static/dist/*", "static/dist/**/*", "fixtures/*"]
 llm_router = ["*.lua"]
 
 [tool.pytest.ini_options]
