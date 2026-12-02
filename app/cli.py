@@ -46,9 +46,9 @@ def main() -> None:
     study.add_argument("--start")
     study.add_argument("--end")
     study.add_argument("--as-of")
-    study.add_argument("--slippage-bps", type=Decimal, default=Decimal(2))
-    study.add_argument("--latency-ms", type=int, default=400)
-    study.add_argument("--allow-chase", action="store_true", help="Replay with the chase filter turned off")
+    study.add_argument("--slippage-bps", type=Decimal)
+    study.add_argument("--latency-ms", type=int)
+    study.add_argument("--allow-chase", action="store_true", default=None, help="Replay with the chase filter turned off")
     sub.add_parser("doctor", help="Report the host hardware and configured local components")
     from app.adaptive_cli import register_adaptive_commands
     from app.registry_cli import register_registry_commands
@@ -73,12 +73,13 @@ def main() -> None:
         return
     if args.command == "portfolio":
         url = f"http://127.0.0.1:{args.port}/api/portfolio"
+        token = settings.portfolio_control_token.get_secret_value()
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
         if args.action == "status":
-            reply = httpx.get(url, timeout=10, trust_env=False)
+            reply = httpx.get(url, headers=headers, timeout=10, trust_env=False)
         else:
-            token = settings.portfolio_control_token.get_secret_value()
             reply = httpx.post(
-                f"{url}/control/{args.action}", headers={"Authorization": f"Bearer {token}"} if token else {},
+                f"{url}/control/{args.action}", headers=headers,
                 timeout=10, trust_env=False,
             )
         reply.raise_for_status()

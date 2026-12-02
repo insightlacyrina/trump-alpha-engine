@@ -30,7 +30,7 @@ export function Settings({ engine, demo, token, setToken, control }: {
     <ViewHeader title="设置与风控" className="settings-heading" />
     <DeepHint className="settings-group" text="Bearer 令牌仅保存在浏览器当前会话内存，刷新或关闭标签后需重新注入">
       <h2>鉴权与推理配额</h2>
-      <SettingRow label={<label htmlFor="control-token">控制操作 Bearer 令牌</label>}>
+      <SettingRow label={<label htmlFor="control-token">{demo ? '控制操作' : '组合读取与控制'} Bearer 令牌</label>}>
         <input id="control-token" className="token-input" type="password" value={token}
           placeholder={tokenPlaceholder} autoComplete="off" spellCheck={false}
           onChange={event => setToken(event.currentTarget.value)} />

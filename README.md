@@ -1,5 +1,10 @@
 # Trump Alpha Engine 0.2
 
+[v0.2.1 缺陷修复、迁移与验收记录](docs/v021.md)
+[审查修复与重跑说明](docs/review-hardening.md) · [备份、升级与运维](docs/operations.md)
+
+macOS 可双击 [`start-service.command`](start-service.command)，启动独立的本地模拟与研究服务。默认使用项目内 `.data` 和 `http://127.0.0.1:8794`。终端按 `Ctrl+C` 停止。可用 `ALPHA_PORT` 和 `ALPHA_DATA_DIR` 指定其他端口和数据目录。
+
 本地运行的政策事件研究与美股模拟盘。系统从公开政策、披露和媒体源接收事件，经本地去重、分类、图谱与行情核验后，把少量高分事件送往 `gemini-4-hydrogen`。策略、行情与定时回填保存在本地。模拟组合以每个账户 ¥10,000 独立运行，支持 Shadow 模拟执行及 Alpaca Paper。
 
 ## 启动

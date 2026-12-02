@@ -6,7 +6,7 @@ services:
     command:
       - redpanda
       - start
-      - "--kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092"
+      - "--kafka-addr=internal://0.0.0.0:9092|sasl,external://0.0.0.0:19092|sasl"
       - "--advertise-kafka-addr=internal://redpanda:9092,external://127.0.0.1:19092"
       - "--rpc-addr=redpanda:33145"
       - "--advertise-rpc-addr=redpanda:33145"
@@ -20,6 +20,12 @@ services:
       - redpanda.auto_create_topics_enabled=false
     environment:
       REDPANDA_PROTECTED_MODE: "false"
+      RP_BOOTSTRAP_USER: "alpha-admin:${KAFKA_ADMIN_PASSWORD:?Set KAFKA_ADMIN_PASSWORD in .env}:SCRAM-SHA-256"
+      KAFKA_ADMIN_PASSWORD: "${KAFKA_ADMIN_PASSWORD:?Set KAFKA_ADMIN_PASSWORD in .env}"
+    configs:
+      - source: redpanda_security
+        target: /etc/redpanda/.bootstrap.yaml
+    networks: [broker]
     ports:
       - "127.0.0.1:19092:19092"
     volumes:
@@ -27,34 +33,44 @@ services:
     mem_limit: 1408m
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "rpk", "cluster", "info", "-X", "brokers=redpanda:9092"]
+      test: ["CMD-SHELL", 'rpk cluster info -X brokers=redpanda:9092 -X user=alpha-admin -X pass="$$KAFKA_ADMIN_PASSWORD" -X sasl.mechanism=SCRAM-SHA-256']
       interval: 5s
       timeout: 5s
       retries: 30
 
   topics:
     image: docker.redpanda.com/redpandadata/redpanda:v26.3.1
-    entrypoint: ["rpk"]
+    entrypoint: ["/bin/sh", "-ec"]
+    environment:
+      KAFKA_ADMIN_PASSWORD: "${KAFKA_ADMIN_PASSWORD:?Set KAFKA_ADMIN_PASSWORD in .env}"
+      KAFKA_ENGINE_PASSWORD: "${KAFKA_ENGINE_PASSWORD:?Set KAFKA_ENGINE_PASSWORD in .env}"
+      KAFKA_PORTFOLIO_PASSWORD: "${KAFKA_PORTFOLIO_PASSWORD:?Set KAFKA_PORTFOLIO_PASSWORD in .env}"
+    networks: [broker]
     command:
-      - topic
-      - create
-      - raw.social
-      - raw.policy
-      - raw.sec
-      - raw.media
-      - enriched.signals
-      - trade.proposals
-      - "--if-not-exists"
-      - "--partitions=1"
-      - "--replicas=1"
-      - "--topic-config=retention.ms=604800000"
-      - "--topic-config=retention.bytes=134217728"
-      - "--topic-config=segment.bytes=16777216"
-      - "--topic-config=max.message.bytes=10485760"
-      - "--topic-config=write.caching=false"
-
-      - "-X"
-      - "brokers=redpanda:9092"
+      - |
+        admin() {
+          rpk -X brokers=redpanda:9092 -X admin.hosts=redpanda:9644 -X user=alpha-admin \
+            -X pass="$$KAFKA_ADMIN_PASSWORD" -X sasl.mechanism=SCRAM-SHA-256 "$$@"
+        }
+        provision() {
+          admin security user create "$$1" --new-password "$$2" --mechanism SCRAM-SHA-256 ||
+            admin security user update "$$1" --new-password "$$2" --mechanism SCRAM-SHA-256
+        }
+        provision alpha-engine "$$KAFKA_ENGINE_PASSWORD"
+        provision alpha-portfolio "$$KAFKA_PORTFOLIO_PASSWORD"
+        admin topic create raw.social raw.policy raw.sec raw.media enriched.signals trade.proposals \
+          --if-not-exists --partitions=1 --replicas=1 \
+          --topic-config=retention.ms=604800000 --topic-config=retention.bytes=134217728 \
+          --topic-config=segment.bytes=16777216 --topic-config=max.message.bytes=10485760 \
+          --topic-config=write.caching=false
+        admin security acl create --allow-principal alpha-engine --operation read,write,describe \
+          --topic raw.social,raw.policy,raw.sec,raw.media
+        admin security acl create --allow-principal alpha-engine --operation write,describe \
+          --topic enriched.signals,trade.proposals
+        admin security acl create --allow-principal alpha-engine --operation read,describe --group trump-alpha-engine-v1
+        admin security acl create --allow-principal alpha-engine --operation idempotentwrite --cluster
+        admin security acl create --allow-principal alpha-portfolio --operation read,describe --topic trade.proposals
+        admin security acl create --allow-principal alpha-portfolio --operation read,describe --group trump-alpha-portfolio-v1
     depends_on:
       redpanda:
         condition: service_healthy
@@ -108,6 +124,17 @@ services:
       interval: 5s
       timeout: 3s
       retries: 15
+
+configs:
+  redpanda_security:
+    content: |
+      superusers:
+        - alpha-admin
+      kafka_enable_authorization: true
+      admin_api_require_auth: true
+
+networks:
+  broker:
 
 volumes:
   redpanda-data:

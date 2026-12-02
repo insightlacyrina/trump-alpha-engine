@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import random
 import sqlite3
@@ -44,6 +46,11 @@ class CursorStore:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS ingestion_cursors (source TEXT PRIMARY KEY, cursor TEXT)"
             )
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS ingestion_receipts (
+                    event_id TEXT NOT NULL, envelope_sha256 TEXT NOT NULL, PRIMARY KEY(event_id, envelope_sha256)
+                )
+            """)
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.path, timeout=5)
@@ -63,6 +70,22 @@ class CursorStore:
                 (name, cursor),
             )
 
+    @staticmethod
+    def envelope(event: RawEvent) -> str:
+        payload = json.dumps(event.model_dump(mode="json"), sort_keys=True, separators=(",", ":"),
+                             ensure_ascii=False, allow_nan=False)
+        return hashlib.sha256(payload.encode()).hexdigest()
+
+    def record(self, event: RawEvent) -> None:
+        with closing(self._connect()) as connection, connection:
+            connection.execute("INSERT OR IGNORE INTO ingestion_receipts VALUES (?,?)",
+                               (event.id, self.envelope(event)))
+
+    def contains(self, event: RawEvent) -> bool:
+        with closing(self._connect()) as connection:
+            return connection.execute("SELECT 1 FROM ingestion_receipts WHERE event_id=? AND envelope_sha256=?",
+                                      (event.id, self.envelope(event))).fetchone() is not None
+
 
 class Ingestor:
     def __init__(self, bus: Publisher, cursors: CursorStore):
@@ -71,12 +94,15 @@ class Ingestor:
         self.health: dict[str, dict] = {}
 
     async def publish(self, event: RawEvent) -> None:
+        await asyncio.to_thread(self.cursors.record, event)
         await self.bus.publish(event.topic, event.id, event.model_dump(mode="json"))
 
     async def poll(self, plugin: SourcePlugin) -> int:
         cursor = await asyncio.to_thread(self.cursors.get, plugin.name)
         result = await plugin.fetch(cursor)
         for event in result.events:
+            if event.source != plugin.name:
+                raise ValueError("Collector emitted an event under a different source")
             await self.publish(event)
         if result.cursor != cursor:
             await asyncio.to_thread(self.cursors.set, plugin.name, result.cursor)

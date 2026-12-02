@@ -3,15 +3,56 @@ from __future__ import annotations
 import json
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from sqlite3 import OperationalError
 from types import SimpleNamespace
 
 import httpx
 
 from app import web
 from app.state import State
+from common.config import Settings
 from common.models import RawEvent
 from storage.graph import PolicyGraph
 from storage.market import MarketStore
+
+
+async def test_portfolio_read_access_and_unavailable_snapshot_are_explicit():
+    config = Settings(_env_file=None, portfolio_control_token="fixture-private")
+    app = web.create_app(config, portfolio_only=True)
+    portfolio = SimpleNamespace(settings=config, dashboard=lambda _: {"accounts": []})
+    app.state.portfolio = portfolio
+    token = {"Authorization": "Bearer fixture-private"}
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 32100))
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        for route in ("/api/portfolio", "/api/portfolio/stream", "/api/portfolio/risk/A/buying-power?symbol=SPY&sector=index"):
+            assert (await client.get(route)).status_code == 401
+        assert (await client.get("/api/portfolio", params={"token": "fixture-private"})).status_code == 401
+        assert (await client.get("/api/portfolio", headers={**token, "Origin": "https://elsewhere.test"})).status_code == 403
+        response = await client.get("/api/portfolio", headers=token)
+        assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
+
+        def broken(_):
+            raise OperationalError("database path must remain private")
+
+        portfolio.dashboard = broken
+        for route in ("/api/portfolio", "/api/portfolio/stream"):
+            response = await client.get(route, headers=token)
+            assert response.status_code == 503 and response.json() == {"detail": "portfolio_snapshot_unavailable"}
+
+        portfolio.settings = Settings(_env_file=None)
+        portfolio.dashboard = lambda _: {"accounts": []}
+        assert (await client.get("/api/portfolio")).status_code == 200
+        assert (await client.get("/api/portfolio", headers={"X-Forwarded-For": "192.0.2.8"})).status_code == 403
+
+
+def test_public_health_surfaces_stale_subsystem_without_leaking_positions():
+    sample = SimpleNamespace(tasks=[], health={"subscriptions": "unsubscribed_holdings:HIDDEN", "A": "OSError"},
+                             last_execution_at=datetime.now(UTC) - timedelta(minutes=2))
+    health = web.portfolio_health(sample, True)
+    assert health["portfolio_status"] == "degraded"
+    assert health["portfolio_problems"] == {
+        "subscriptions": "unsubscribed_holdings", "execution": "execution_stale", "accounts": "execution_degraded",
+    }
 
 
 async def test_pulse_uses_persisted_proposal_and_kuzu_after_delivery(tmp_path, monkeypatch):

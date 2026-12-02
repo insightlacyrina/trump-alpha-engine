@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from research.registry import STAGES, Candidate, Registry, ReviewEvidence
+from research.registry import Candidate, Registry, ReviewEvidence
 from research.replay import portfolio_replay
 from research.validation import Observation, dataset, locked, parameter_grid, purged_folds, seal, walk_forward
 
@@ -183,52 +183,38 @@ async def test_pit_portfolio_replay_is_deterministic():
         )
 
 
-def test_candidate_review_and_rollback(tmp_path):
+def test_legacy_candidate_cannot_advance_by_reviewer_attestation(tmp_path):
     digest = "a" * 64
-    artifact = tmp_path / "review.json"
-    with Registry(tmp_path / "registry.db") as registry:
-        for version in ("a", "b"):
-            candidate = Candidate(
-                version=version,
-                hypothesis="The alternative reduces execution drawdown",
-                experiment_id="valid-01",
-                dataset_sha256=digest,
-                challenger_scale=".95",
-                min_confidence=".70",
-            )
-            registry.register(candidate)
-            for stage in STAGES[1:]:
-                mode = (
-                    "forward_paper"
-                    if stage in {"shadow", "approved", "deployed"}
-                    else "historical_point_in_time"
-                )
-                evidence = ReviewEvidence(
-                    version=version,
-                    stage=stage,
-                    dataset_sha256=digest,
-                    mode=mode,
-                    observations=40,
-                    actor="reviewer",
-                    summary="Independent artifact verified for this stage",
-                )
-                artifact.write_text(evidence.model_dump_json())
-                if stage == "approved":
-                    with pytest.raises(ValueError, match="identity"):
-                        registry.advance(version, stage, artifact, actor="other")
-                if stage == "out_of_sample":
-                    artifact.write_text(
-                        evidence.model_copy(update={"mode": "offline_fixture"}).model_dump_json()
-                    )
-                    with pytest.raises(ValueError, match="point-in-time"):
-                        registry.advance(version, stage, artifact, actor="reviewer")
-                    artifact.write_text(evidence.model_dump_json())
-                registry.advance(version, stage, artifact, actor="reviewer")
-        assert registry.champion().version == "b"
-        assert registry.rollback(actor="operator") == "a"
-        assert registry.champion().version == "a"
-        assert registry.status()["audit"][0]["stage"] == "rolled_back"
-        assert registry.rollback(actor="operator") is None
+    candidate = Candidate(
+        version="legacy",
+        hypothesis="The alternative reduces execution drawdown",
+        experiment_id="valid-01",
+        dataset_sha256=digest,
+        challenger_scale=".95",
+        min_confidence=".70",
+    )
+    path = tmp_path / "registry.db"
+    artifact = tmp_path / "asserted.json"
+    artifact.write_text(
+        ReviewEvidence(
+            version=candidate.version,
+            stage="experiment",
+            dataset_sha256=digest,
+            mode="historical_point_in_time",
+            observations=100_000,
+            actor="reviewer",
+            summary="These counts were asserted, not observed",
+        ).model_dump_json()
+    )
+    with Registry(path) as registry:
+        registry.register(candidate)
+        key = b"r" * 32
+        registry.enroll_reviewer("reviewer", key)
+        with pytest.raises(ValueError, match="JSON alone"):
+            registry.advance(candidate.version, "experiment", artifact, actor="reviewer", reviewer_key=key)
+        with pytest.raises(ValueError, match="Legacy parked"):
+            registry.advance(candidate.version, "experiment", actor="reviewer", reviewer_key=key)
+        assert registry.status()["candidates"][0]["governance"] == "legacy_parked"
         assert registry.champion() is None
         with pytest.raises(ValueError):
             Candidate.model_validate({**candidate.model_dump(), "intraday_leverage": 5})

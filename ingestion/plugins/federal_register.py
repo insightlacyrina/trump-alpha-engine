@@ -51,6 +51,7 @@ OFFICIAL = {
 }
 CLAUSE_TAGS = {"HD", "P", "FP", "GPH", "ROW", "AUTH", "SECTNO", "FTNT"}
 EO_REFERENCE = re.compile(r"\bExecutive\s+Order\s+(\d{5})\b", re.IGNORECASE)
+DOCUMENT_NUMBER = re.compile(r"(?<!\d)(?:\d{4}-\d{5}|[A-Z]\d+-\d+)(?!\d)")
 
 
 class FederalRegister:
@@ -73,37 +74,90 @@ class FederalRegister:
     async def fetch(self, cursor: str | None) -> Batch:
         start = date_cursor(cursor)
         today = datetime.now(EASTERN).date()
+        state = json.loads(cursor or "{}")
         if self.inspection:
-            last_poll = json.loads(cursor or "{}").get("checked_on")
-            rows = await self._inspection_rows(last_poll, today)
-        else:
-            rows = await self._published(start[0] or recent_floor(self.lookback_days), today)
-        candidates: dict[str, tuple[str, dict]] = {}
+            return await self._inspect(state, start, today)
+        floor = recent_floor(self.lookback_days)
+        rows = await self._published(min(start[0] or floor, floor), today)
+        return await self._published_events(rows, state, start)
+
+    async def _inspect(self, state: dict, start: tuple[str, set[str]], today: date) -> Batch:
+        rows = await self._inspection_rows(state.get("checked_on"), today)
+        tracked = state.get("versions", {})
+        candidates: dict[str, tuple[datetime, str, dict]] = {}
         for row in rows:
             identifier = row.get("document_number")
             filed_at = row.get("filed_at")
-            value = filed_at if self.inspection else row.get("publication_date")
-            if not value or not identifier or not row.get("title"):
+            if not filed_at or not identifier or not row.get("title"):
                 continue
-            if self.inspection and str(row.get("type", "")).casefold() not in {
-                "presidential document",
-                "presdocu",
-            }:
+            if str(row.get("type", "")).casefold() not in {"presidential document", "presdocu"}:
                 continue
-            updated = row.get("pdf_updated_at") if self.inspection else None
-            version = self._version(identifier, updated)
-            cursor_value = max(value, updated or value)
-            if self.inspection:
-                cursor_value = iso_time(cursor_value).astimezone(UTC).isoformat()
-            if cursor_value > start[0] or (cursor_value == start[0] and version not in start[1]):
-                candidates[version] = (cursor_value, row)
-        ordered = sorted(candidates.items(), key=lambda pair: (pair[1][0], pair[0]))
-        events = [await self._event(row, version) for version, (_, row) in ordered]
-        result = save_date_cursor(start, [(value, version) for version, (value, _) in ordered])
-        if self.inspection:
-            state = json.loads(result) if result else {"date": "", "ids": []}
-            result = json.dumps({**state, "checked_on": today.isoformat()})
-        return Batch(events, result)
+            updated = row.get("pdf_updated_at")
+            value = max(iso_time(filed_at), iso_time(updated or filed_at)).astimezone(UTC)
+            previous = candidates.get(identifier)
+            if previous is None or previous[0] <= value:
+                candidates[identifier] = (value, self._version(identifier, updated), row)
+        events, elapsed = [], []
+        for identifier, (value, version, row) in sorted(candidates.items(), key=lambda item: item[1][:2]):
+            cursor_value = value.isoformat()
+            prior = tracked.get(identifier)
+            if prior and prior["seen"] >= cursor_value:
+                continue
+            baseline = not prior and "versions" not in state and (
+                cursor_value < start[0] or (cursor_value == start[0] and version in start[1])
+            )
+            event_id = f"federal-register:{version}:public_inspection"
+            if not baseline:
+                text, url, _ = await self._full_text(row)
+                events.append(self._event(row, event_id, text or "", url, prior and prior["event_id"],
+                                          value if prior else None))
+            elapsed.append((cursor_value, version))
+            tracked[identifier] = {"event_id": event_id, "seen": cursor_value}
+        return Batch(events, self._cursor(start, elapsed, tracked, checked_on=today.isoformat()))
+
+    async def _published_events(self, rows: list[dict], state: dict, start: tuple[str, set[str]]) -> Batch:
+        tracked = state.get("versions", {})
+        candidates = {
+            row["document_number"]: row for row in rows
+            if row.get("document_number") and row.get("publication_date") and row.get("title")
+        }
+        events, elapsed = [], []
+        for identifier, row in sorted(candidates.items(), key=lambda item: (item[1]["publication_date"], item[0])):
+            prior = tracked.get(identifier)
+            row_hash = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+            validators = prior if prior and row_hash == prior["row_hash"] else None
+            text, url, headers = await self._full_text(row, validators)
+            if text is None or (not text and prior and prior["full_text"]):
+                continue
+            body_hash = hashlib.sha256(" ".join(text.split()).encode()).hexdigest()
+            fingerprint = hashlib.sha256(f"{row_hash}:{body_hash}".encode()).hexdigest()
+            value = row["publication_date"]
+            base_id = f"federal-register:{identifier}:published"
+            if prior and prior["fingerprint"] == fingerprint:
+                tracked[identifier] = {**prior, **headers}
+                continue
+            event_id = base_id
+            if prior:
+                revision_digest = hashlib.sha256((prior["event_id"] + ":" + fingerprint).encode()).hexdigest()
+                event_id = f"{base_id}:{revision_digest[:20]}"
+            baseline = not prior and "versions" not in state and (
+                value < start[0] or (value == start[0] and identifier in start[1])
+            )
+            if not baseline:
+                events.append(self._event(row, event_id, text, url, prior and prior["event_id"],
+                                          datetime.now(UTC) if prior else None))
+            elapsed.append((value, identifier))
+            tracked[identifier] = {
+                "event_id": event_id, "seen": value, "row_hash": row_hash, "fingerprint": fingerprint,
+                "full_text": bool(text), **headers,
+            }
+        return Batch(events, self._cursor(start, elapsed, tracked))
+
+    @staticmethod
+    def _cursor(start, elapsed, tracked, **extra) -> str:
+        current = json.loads(save_date_cursor(start, elapsed) or '{"date":"","ids":[]}')
+        latest = sorted(tracked, key=lambda key: (tracked[key]["seen"], key), reverse=True)[:512]
+        return json.dumps({**current, **extra, "versions": {key: tracked[key] for key in latest}})
 
     @staticmethod
     def _version(identifier: str, updated: str | None) -> str:
@@ -157,21 +211,26 @@ class FederalRegister:
                 return rows
             page += 1
 
-    async def _event(self, row: dict, version: str) -> RawEvent:
+    def _event(
+        self, row: dict, event_id: str, text: str, text_url: str | None, revision_of: str | None,
+        observed: datetime | None,
+    ) -> RawEvent:
         identifier = row["document_number"]
         value = row["filed_at"] if self.inspection else row["publication_date"]
         stage = "public_inspection" if self.inspection else "published"
-        text, text_url = await self._full_text(row)
-        pdf = row.get("pdf_url")
+        pdf = official_url(row.get("pdf_url"))
         order_number = row.get("executive_order_number")
-        timestamp: datetime = iso_time(value) if "T" in value or len(value) > 10 else eastern_date(value)
+        timestamp = observed or (iso_time(value) if len(value) > 10 else eastern_date(value))
+        precision = ("observed" if observed and not self.inspection else
+                     "timestamp" if len(value) > 10 else "date")
         references = sorted(set(EO_REFERENCE.findall(text or "")) - {str(order_number)})
+        correction_docs = DOCUMENT_NUMBER.findall(json.dumps(row.get("correction_of")))
         return RawEvent(
-            id=f"federal-register:{version}:{stage}",
+            id=event_id,
             source=self.name,
             topic="raw.policy",
             title=row["title"],
-            url=row.get("html_url") or pdf or f"https://www.federalregister.gov/d/{identifier}",
+            url=official_url(row.get("html_url")) or pdf or f"https://www.federalregister.gov/d/{identifier}",
             text=text or row.get("abstract") or "",
             published_at=timestamp,
             metadata={
@@ -183,22 +242,33 @@ class FederalRegister:
                 "scheduled_publication_date": row.get("publication_date"),
                 "presidential_subtype": row.get("subtype"),
                 "correction_of": row.get("correction_of"),
+                "correction_document_keys": [f"federal-register:{number}" for number in sorted(set(correction_docs))],
+                "revision_of": revision_of,
                 "pdf_updated_at": row.get("pdf_updated_at"),
                 "full_text_url": text_url,
                 "has_full_text": bool(text),
                 "pdf_url": pdf,
                 "public_verified": True,
-                "timestamp_precision": "timestamp" if len(value) > 10 else "date",
+                "timestamp_precision": precision,
+                "confirmation_required": self.inspection,
             },
         )
 
-    async def _full_text(self, row: dict) -> tuple[str, str | None]:
+    async def _full_text(self, row: dict, previous: dict | None = None) -> tuple[str | None, str | None, dict]:
         for field in ("raw_text_url", "body_html_url", "full_text_xml_url"):
-            url = row.get(field)
-            if not url or urlsplit(url).hostname not in OFFICIAL:
+            url = official_url(row.get(field))
+            if not url:
                 continue
             with suppress(httpx.HTTPError, ElementTree.ParseError):
-                response = await self.client.get(url)
+                conditional = {}
+                if previous and url == previous.get("text_url"):
+                    if previous.get("etag"):
+                        conditional["If-None-Match"] = previous["etag"]
+                    if previous.get("last_modified"):
+                        conditional["If-Modified-Since"] = previous["last_modified"]
+                response = await self.client.get(url, headers=conditional, follow_redirects=False)
+                if response.status_code == 304 and conditional:
+                    return None, url, {}
                 response.raise_for_status()
                 if field == "raw_text_url" and "html" not in response.headers.get("content-type", ""):
                     text = response.text.strip()
@@ -214,5 +284,16 @@ class FederalRegister:
                 else:
                     text = plain_html(response.text)
                 if text:
-                    return text, str(response.url)
-        return "", None
+                    return text, url, {"text_url": url, "etag": response.headers.get("etag"),
+                                       "last_modified": response.headers.get("last-modified")}
+        return "", None, {}
+
+
+def official_url(value: object) -> str | None:
+    if isinstance(value, str):
+        with suppress(ValueError):
+            parts = urlsplit(value)
+            if (parts.scheme == "https" and parts.hostname in OFFICIAL
+                    and parts.username is None and parts.password is None and parts.port in {None, 443}):
+                return value
+    return None

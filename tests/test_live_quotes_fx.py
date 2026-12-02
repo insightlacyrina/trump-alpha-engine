@@ -9,9 +9,12 @@ from decimal import Decimal
 import httpx
 import pytest
 
+from common.config import Settings
 from portfolio.assets import ASSETS, AssetProvider
 from portfolio.fx import ECB_REFERENCE, FXProvider
 from portfolio.quotes import LiveQuotes
+from portfolio.service import PortfolioService
+from research.pit import PointInTimeStore
 
 NOW = datetime(2026, 11, 27, 15, 30, tzinfo=UTC)
 
@@ -143,6 +146,42 @@ async def test_iex_symbol_cap_preserves_priority_order():
         symbols = [f"X{index}" for index in reversed(range(35))]
         assert await provider.set_symbols(symbols + [symbols[0]]) == tuple(symbols[:30])
         assert provider.overflow == tuple(symbols[30:])
+
+
+async def test_live_pit_archives_changed_same_nanosecond_quotes_and_withdrawals():
+    now = NOW
+    async with httpx.AsyncClient() as client:
+        with PointInTimeStore() as store:
+            provider = LiveQuotes(client, "fixture", "fixture", clock=lambda: now)
+            pool = await provider.set_symbols(["SPY"])
+            sent = set(pool)
+            provider.connected = True
+            provider.connection = 1
+            provider._process({"T": "subscription", "quotes": ["SPY"]}, sent)
+            service = PortfolioService(Settings.model_construct(), None, None, provider, None, {}, pit=store)
+
+            provider._process(quote_row(), sent)
+            await service.archive_quotes(now, pool)
+            first = store.quotes_as_of(now)[0]
+
+            now += timedelta(seconds=1)
+            provider._process(quote_row(bp=600.02), sent)
+            await service.archive_quotes(now, pool)
+            corrected = store.quotes_as_of(now)[0]
+            assert corrected.quote_key == first.quote_key and corrected.bid == 600.02
+            assert store.quotes_as_of(NOW) == [first]
+
+            now += timedelta(seconds=1)
+            provider._process(quote_row(bp=600.02, bs=0), sent)
+            assert provider.fillable("SPY", now) is None
+            await service.archive_quotes(now, pool)
+            withdrawal = store.quotes_as_of(now)[0]
+            assert withdrawal.quote_key == first.quote_key and withdrawal.bid_size == 0
+
+            now += timedelta(seconds=1)
+            provider._process(quote_row(bp=600.02, bs=0), sent)
+            await service.archive_quotes(now, pool)
+            assert store.quote_versions(now) == [first, corrected, withdrawal]
 
 
 async def test_ecb_cross_rate_cache_etag_and_stale_fail_closed():

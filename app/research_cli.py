@@ -60,7 +60,7 @@ def research_command(args):
 
         return asyncio.run(portfolio_replay(
             data, slippage_bps=args.slippage_bps, latency_ms=args.latency_ms,
-            block_chase_risk=not args.allow_chase,
+            block_chase_risk=False if args.allow_chase else None,
         ))
     from research.event_study import event_study
     from research.validation import MODES

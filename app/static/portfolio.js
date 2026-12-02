@@ -21,7 +21,7 @@ const PLACEHOLDER = "—";
 const COLOR = ["#bbe6a6", "#96c5dc", "#f2bf91", "#afb0cd"];
 const state = {
   report: null, engine: null, account: "", chart: "nav_cny", book: "positions",
-  token: "", dialog: null, pending: false, streaming: false, refreshed: false, updatedAt: 0,
+  token: "", dialog: null, pending: false, portfolioRequest: 0, snapshotAt: null,
 };
 
 const finite = (value) => value != null && value !== "" && Number.isFinite(Number(value));
@@ -434,22 +434,40 @@ function render() {
 }
 
 function accept(raw) {
-  state.report = raw.portfolio || raw;
+  const report = raw?.portfolio || raw;
+  if (!report || !Array.isArray(report.accounts)) throw Error("invalid_portfolio");
+  state.report = report;
   if (raw.portfolio) state.engine = {...state.engine, quota: raw.quota, pipeline: raw.pipeline};
-  state.refreshed = true;
-  state.updatedAt = Date.now();
+  state.snapshotAt = report.as_of || new Date().toISOString();
   render();
 }
 
 async function fetchPortfolio() {
+  const request = ++state.portfolioRequest;
   try {
-    const response = await fetch("/api/portfolio", {cache: "no-store"});
+    const headers = state.token ? {Authorization: `Bearer ${state.token}`} : {};
+    const response = await fetch("/api/portfolio", {cache: "no-store", headers, signal: AbortSignal.timeout(4500)});
     if (!response.ok) throw Error(String(response.status));
-    accept(await response.json());
-    if (!state.streaming) stateLabel("connection", "定时刷新", "good");
+    const report = await response.json();
+    if (request !== state.portfolioRequest) return;
+    accept(report);
+    const executed = state.report.last_execution_at;
+    if (executed === null) stateLabel("connection", "等待首次更新", "warning");
+    else if (Date.parse(state.snapshotAt) - Date.parse(executed) > 20000) {
+      stateLabel("connection", `数据滞后 · ${timeLabel(executed)} ET`, "warning");
+    } else stateLabel("connection", "定时刷新", "good");
   } catch (error) {
-    const status = error.message === "503" || error.message === "404" ? "模拟盘尚未启用" : "连接中断";
-    if (!state.streaming) stateLabel("connection", status, "warning");
+    if (request !== state.portfolioRequest) return;
+    if (error.message === "401" || error.message === "403") {
+      state.report = null;
+      state.snapshotAt = null;
+      render();
+      stateLabel("connection", "检查控制令牌", "warning");
+    } else {
+      const status = state.snapshotAt ? `连接中断 · ${timeLabel(state.snapshotAt)} ET 快照`
+        : error.message === "404" ? "模拟盘尚未启用" : "暂时无法读取组合";
+      stateLabel("connection", status, "warning");
+    }
   }
 }
 
@@ -521,27 +539,6 @@ async function fetchResearch() {
   }
 }
 
-function startStream() {
-  if (!("EventSource" in window)) return;
-  const stream = new EventSource("/api/portfolio/stream");
-  const receive = (event) => {
-    try {
-      accept(JSON.parse(event.data));
-      state.streaming = true;
-      stateLabel("connection", "实时推送", "good");
-    } catch {
-      state.streaming = false;
-      stateLabel("connection", "数据暂停", "warning");
-    }
-  };
-  stream.addEventListener("portfolio", receive);
-  stream.onmessage = receive;
-  stream.onerror = () => {
-    state.streaming = false;
-    stateLabel("connection", state.refreshed ? "正在重新连接" : "等待服务", "warning");
-  };
-}
-
 const prompts = {
   cancel: ["撤除挂单", "撤单会暂停开仓。已持有头寸仍由模拟盘管理。", "确认撤单"],
   flatten: ["平仓", "暂停开仓、撤除挂单，并在可成交时关闭模拟持仓。", "确认平仓"],
@@ -610,7 +607,14 @@ $("control-dialog").addEventListener("close", () => {
   state.dialog = null;
   if ($("control-dialog").returnValue === "accept") {
     if (action === "token") {
-      state.token = $("token").value.trim();
+      const token = $("token").value.trim();
+      if (token !== state.token) {
+        state.token = token;
+        state.report = null;
+        state.snapshotAt = null;
+        render();
+        fetchPortfolio();
+      }
       $("controls-feedback").textContent = state.token ? "已设置本页令牌" : "已清除本页令牌";
     } else if (action) control(action);
   }
@@ -621,9 +625,8 @@ render();
 fetchPortfolio();
 fetchEngine();
 fetchResearch();
-startStream();
+setInterval(fetchPortfolio, 5000);
 setInterval(() => {
-  if (!state.streaming || Date.now() - state.updatedAt > 15000) fetchPortfolio();
   fetchEngine();
   fetchResearch();
 }, 15000);

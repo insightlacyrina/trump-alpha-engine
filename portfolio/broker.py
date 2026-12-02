@@ -141,6 +141,42 @@ class AlpacaPaperBroker:
                 raise BrokerRejected("alpaca_asset_not_found") from None
             raise BrokerUnavailable("alpaca_asset_unavailable") from None
 
+    async def account_identity(self) -> str:
+        from alpaca.common.exceptions import APIError
+
+        try:
+            account = await self._call("get_account")
+        except APIError:
+            raise BrokerUnavailable("alpaca_paper_account_unavailable") from None
+        identity = str(getattr(account, "id", "") or "")
+        if not identity:
+            raise BrokerUnavailable("alpaca_paper_account_identity_missing")
+        return hashlib.sha256(identity.encode()).hexdigest()
+
+    async def snapshot_inventory(self) -> tuple[dict[str, Decimal], set[str]]:
+        from alpaca.common.exceptions import APIError
+        from alpaca.trading.enums import QueryOrderStatus
+        from alpaca.trading.requests import GetOrdersRequest
+
+        try:
+            positions, orders = await asyncio.gather(
+                self._call("get_all_positions"),
+                self._call("get_orders", GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500)),
+            )
+        except APIError:
+            raise BrokerUnavailable("alpaca_paper_inventory_unavailable") from None
+        if len(orders) >= 500:
+            raise BrokerUnavailable("alpaca_open_order_snapshot_incomplete")
+        inventory = {position.symbol: self._position_quantity(position) for position in positions}
+        if any(not value.is_finite() for value in inventory.values()):
+            raise BrokerUnavailable("alpaca_paper_position_invalid")
+        return {symbol: qty for symbol, qty in inventory.items() if qty}, {str(order.client_order_id) for order in orders}
+
+    @staticmethod
+    def _position_quantity(position) -> Decimal:
+        remote = Decimal(str(position.qty))
+        return -abs(remote) if _value(position.side) == "short" else remote
+
     async def verify_account(self, *, short: bool, notional: Decimal, reducing: bool) -> None:
         from alpaca.common.exceptions import APIError
 
@@ -171,9 +207,7 @@ class AlpacaPaperBroker:
                 raise BrokerUnavailable("alpaca_position_unavailable") from None
             remote = ZERO
         else:
-            remote = Decimal(str(position.qty))
-            if _value(position.side) == "short":
-                remote = -abs(remote)
+            remote = self._position_quantity(position)
         if not remote.is_finite() or remote != expected:
             raise BrokerUnavailable("alpaca_position_differs_from_local_paper_ledger")
 

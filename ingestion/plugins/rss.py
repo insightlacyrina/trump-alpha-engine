@@ -19,6 +19,17 @@ from .support import plain_html
 BRIEFING_HOSTS = {"www.whitehouse.gov", "whitehouse.gov"}
 
 
+def secure_host(url: str) -> str | None:
+    try:
+        parts = urlsplit(url)
+        if (parts.scheme == "https" and parts.username is None and parts.password is None
+                and parts.port in {None, 443}):
+            return parts.hostname
+    except ValueError:
+        return None
+    return None
+
+
 class RSSFeed:
     def __init__(self, client: httpx.AsyncClient, url: str, *, interval: float = 90,
                  trusted_hosts: set[str] | None = None) -> None:
@@ -37,7 +48,7 @@ class RSSFeed:
             headers["If-None-Match"] = state["etag"]
         if state.get("last_modified"):
             headers["If-Modified-Since"] = state["last_modified"]
-        reply = await self.client.get(self.url, headers=headers)
+        reply = await self.client.get(self.url, headers=headers, follow_redirects=False)
         if reply.status_code == 304:
             return Batch([], cursor)
         reply.raise_for_status()
@@ -72,7 +83,7 @@ class RSSFeed:
         content = "\n".join(x.get("value", "") for x in entry.get("content", [])) or entry.get("summary", "")
         stamp = entry.get("published_parsed") or entry.get("updated_parsed")
         published = datetime.fromtimestamp(calendar.timegm(stamp), UTC) if stamp else datetime.now(UTC)
-        feed_host, article_host = urlsplit(self.url).hostname, urlsplit(url).hostname
+        feed_host, article_host = secure_host(self.url), secure_host(url)
         metadata = {
             "public_verified": feed_host in self.trusted_hosts and article_host in self.trusted_hosts,
             "timestamp_precision": "timestamp" if stamp else "discovered",
@@ -81,8 +92,8 @@ class RSSFeed:
         for enclosure in entry.get("enclosures", []):
             mime = str(enclosure.get("type", ""))
             asset = urljoin(self.url, str(enclosure.get("href", "")))
-            if (article_host in BRIEFING_HOSTS and mime.startswith(("audio/", "video/"))
-                    and urlsplit(asset).scheme == "https"):
+            if (feed_host in BRIEFING_HOSTS and article_host in BRIEFING_HOSTS and mime.startswith(("audio/", "video/"))
+                    and secure_host(asset) in self.trusted_hosts | BRIEFING_HOSTS):
                 metadata.update(media_url=asset, media_mime=mime, official_briefing=True)
                 if any(marker in title.casefold() for marker in ("briefing", "remarks", "speech", "address")):
                     priority = "P0"

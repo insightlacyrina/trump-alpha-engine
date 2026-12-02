@@ -84,6 +84,25 @@ class DecisionJournal:
             })
         return result
 
+    def policy_cluster(self, event_id: str) -> str:
+        row = self.db.execute("SELECT body FROM inbox WHERE event_id=?", (event_id,)).fetchone()
+        if row is not None:
+            try:
+                event = json.loads(row[0]).get("execution_event") or {}
+                return str(event.get("policy_cluster_id") or event_id)
+            except (ValueError, AttributeError):
+                pass
+        return event_id
+
+    def decisions_between(self, start: datetime, end: datetime) -> list[dict]:
+        return [
+            {**json.loads(row["body"]), "status": row["status"], "detail": row["detail"]}
+            for row in self.db.execute(
+                "SELECT * FROM decisions WHERE at>=? AND at<=? ORDER BY at,id",
+                (start.timestamp(), end.timestamp()),
+            )
+        ]
+
     def set(self, **controls: bool | str) -> None:
         with self.db:
             self.db.executemany("INSERT OR REPLACE INTO controls VALUES (?,?)",

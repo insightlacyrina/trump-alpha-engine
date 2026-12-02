@@ -19,7 +19,10 @@ def snapshot(bars: Sequence[Bar], previous_close: datetime, as_of: datetime) -> 
     if not bars:
         return {"status": "unavailable"}
 
-    frame = pl.DataFrame(bars).filter(pl.col("timestamp") <= as_of).sort("timestamp")
+    frame = pl.DataFrame(bars).filter(pl.col("timestamp") <= as_of)
+    if "available_at" in frame.columns:
+        frame = frame.filter(pl.col("available_at") <= as_of)
+    frame = frame.sort("timestamp")
     if frame.is_empty():
         return {"status": "unavailable"}
     latest = frame.row(-1, named=True)
@@ -32,6 +35,7 @@ def snapshot(bars: Sequence[Bar], previous_close: datetime, as_of: datetime) -> 
     return {
         "status": "stale" if as_of - end > timedelta(minutes=20) else "available",
         "timestamp": end.isoformat(),
+        **{key: latest[key].isoformat() for key in ("received_at", "available_at") if latest.get(key) is not None},
         "open": latest["open"],
         "high": latest["high"],
         "low": latest["low"],

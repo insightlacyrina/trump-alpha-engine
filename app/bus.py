@@ -30,24 +30,36 @@ class Message:
 
 class KafkaBus:
     def __init__(self, bootstrap: str, *, topics: tuple[str, ...] = RAW_TOPICS,
-                 group: str = "trump-alpha-engine-v1", read_only: bool = False) -> None:
+                 group: str = "trump-alpha-engine-v1", read_only: bool = False,
+                 username: str = "", password: str = "", allow_plaintext: bool = False) -> None:
         self.bootstrap = bootstrap
         self.topics = topics
         self.group = group
         self.read_only = read_only
         self.producer: AIOKafkaProducer | None = None
         self.consumer: AIOKafkaConsumer | None = None
+        self.pending: ConsumerRecord | None = None
+        if username and password:
+            self.authentication = {
+                "security_protocol": "SASL_PLAINTEXT", "sasl_mechanism": "SCRAM-SHA-256",
+                "sasl_plain_username": username, "sasl_plain_password": password,
+            }
+        elif not username and not password and allow_plaintext:
+            self.authentication = {}
+        else:
+            raise ValueError("Kafka requires SCRAM credentials for this service")
 
     @asynccontextmanager
     async def start(self) -> AsyncIterator[KafkaBus]:
         if not self.read_only:
             self.producer = AIOKafkaProducer(
                 bootstrap_servers=self.bootstrap, enable_idempotence=True, max_request_size=10 * 1024**2,
+                **self.authentication,
             )
         self.consumer = AIOKafkaConsumer(
             *self.topics, bootstrap_servers=self.bootstrap, group_id=self.group,
             enable_auto_commit=False, auto_offset_reset="earliest", max_poll_records=32,
-            max_partition_fetch_bytes=10 * 1024**2,
+            max_partition_fetch_bytes=10 * 1024**2, **self.authentication,
         )
         try:
             if self.producer:
@@ -66,7 +78,19 @@ class KafkaBus:
 
     async def messages(self) -> AsyncIterator[Message]:
         assert self.consumer
-        async for item in self.consumer:
+        while True:
+            # Kafka advances the fetch position before the durable inbox commits.
+            # A restarted handler must never acknowledge a later record over a failed one.
+            if self.pending is not None:
+                failed = self.pending
+                partition = TopicPartition(failed.topic, failed.partition)
+                if partition in self.consumer.assignment():
+                    committed = await self.consumer.committed(partition)
+                    if (committed is None or committed <= failed.offset) and partition in self.consumer.assignment():
+                        self.consumer.seek(partition, failed.offset)
+                self.pending = None
+            item = await self.consumer.getone()
+            self.pending = item
             identity = f"{item.topic}:{item.partition}:{item.offset}"
             key = item.key.decode(errors="replace") if item.key else None
             yield Message(identity, item.topic, (item.value or b"").decode(errors="replace"), item, key)
@@ -74,7 +98,10 @@ class KafkaBus:
     async def acknowledge(self, message: Message) -> None:
         assert self.consumer and isinstance(message.position, ConsumerRecord)
         item = message.position
+        if item is not self.pending:
+            raise ValueError("Kafka acknowledgement does not match the current record")
         await self.consumer.commit({TopicPartition(item.topic, item.partition): item.offset + 1})
+        self.pending = None
 
 
 class SQLiteBus:

@@ -28,6 +28,10 @@ class Observation:
     net_return: float
     regime: str = "unknown"
     outcome_available_at: datetime | None = None
+    source_event_id: str | None = None
+    event_cluster: str | None = None
+    gross_return: float | None = None
+    cost_return: float | None = None
 
     def __post_init__(self) -> None:
         for name in ("signal_at", "available_at", "outcome_at"):
@@ -38,6 +42,15 @@ class Observation:
             raise ValueError("Observation violates point-in-time ordering")
         if not math.isfinite(self.net_return) or not 0 <= self.confidence <= 1:
             raise ValueError("Invalid return or confidence")
+        if (self.gross_return is not None or self.cost_return is not None) and (
+            self.gross_return is None
+            or self.cost_return is None
+            or not math.isfinite(self.gross_return)
+            or not math.isfinite(self.cost_return)
+            or self.cost_return < 0
+            or not math.isclose(self.net_return, self.gross_return - self.cost_return, abs_tol=1e-9)
+        ):
+            raise ValueError("Net outcomes must reconcile to the observed gross return and costs")
 
     @classmethod
     def from_row(cls, row: dict, *, require_label_availability: bool = False) -> Observation:
@@ -52,6 +65,10 @@ class Observation:
             float(row["net_return"]),
             str(row.get("regime", "unknown")),
             utc(row["outcome_available_at"]) if row.get("outcome_available_at") is not None else None,
+            str(row["source_event_id"]) if row.get("source_event_id") else None,
+            str(row["event_cluster"]) if row.get("event_cluster") else None,
+            float(row["gross_return"]) if row.get("gross_return") is not None else None,
+            float(row["cost_return"]) if row.get("cost_return") is not None else None,
         )
 
 
@@ -133,7 +150,10 @@ def seal(
     return manifest
 
 
-def locked(path: Path, split_file: Path) -> tuple[dict, dict[str, list[Observation]]]:
+def locked_with_rows(
+    path: Path,
+    split_file: Path,
+) -> tuple[dict, dict[str, list[Observation]], list[Observation]]:
     meta, rows = dataset(path)
     manifest = json.loads(split_file.read_text(encoding="utf-8"))
     if not isinstance(manifest, dict) or manifest.get("split_schema") != _SPLIT_SCHEMA:
@@ -146,7 +166,33 @@ def locked(path: Path, split_file: Path) -> tuple[dict, dict[str, list[Observati
     partition = _split(rows, validation_start, test_start, utc(manifest["as_of"]))
     if {name: len(sample) for name, sample in partition.items()} != manifest["sizes"]:
         raise ValueError("Locked split membership differs from the manifest")
+    return manifest, partition, rows
+
+
+def locked(path: Path, split_file: Path) -> tuple[dict, dict[str, list[Observation]]]:
+    manifest, partition, _ = locked_with_rows(path, split_file)
     return manifest, partition
+
+
+def validate_independence(partitions: dict[str, list[Observation]]) -> None:
+    """Guard the original source event and its cluster across all frozen partitions."""
+    events: dict[str, str] = {}
+    clusters: dict[str, str] = {}
+    for phase, observations in partitions.items():
+        for row in observations:
+            if (
+                not row.source_event_id
+                or not row.event_cluster
+                or row.gross_return is None
+                or row.cost_return is None
+            ):
+                raise ValueError(
+                    "Governance observations require original event, cluster, gross return and costs"
+                )
+            if events.setdefault(row.source_event_id, phase) != phase:
+                raise ValueError("A source event overlaps frozen research partitions")
+            if clusters.setdefault(row.event_cluster, phase) != phase:
+                raise ValueError("A source event cluster overlaps frozen research partitions")
 
 
 def purged_folds(

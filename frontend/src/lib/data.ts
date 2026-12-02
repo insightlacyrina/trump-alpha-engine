@@ -22,6 +22,14 @@ export function clock(value: string | null | undefined) {
   }).format(at);
 }
 
+export function snapshotTime(value: string | null) {
+  const at = value ? new Date(value) : null;
+  return !at || Number.isNaN(+at) ? missing : new Intl.DateTimeFormat('zh-CN', {
+    month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+    hourCycle: 'h23', timeZone: 'America/New_York',
+  }).format(at);
+}
+
 const statusLabels: Record<string, string> = {
   pending: '在途', partially_filled: '部分成交', filled: '已成交', canceled: '已撤单',
   rejected: '已拒绝', expired: '已过期', market: '市价', limit: '限价', stop: '止损',
@@ -48,10 +56,15 @@ export interface Engine {
   settings: SettingsStatus | null;
   health: Health | null;
   loaded: boolean;
+  portfolioSync: {
+    status: 'loading' | 'ready' | 'stale' | 'disabled' | 'unauthorized' | 'error';
+    asOf: string | null;
+  };
 }
 
 const empty: Engine = {
   graph: null, dashboard: null, portfolio: null, research: null, settings: null, health: null, loaded: false,
+  portfolioSync: { status: 'loading', asOf: null },
 };
 const endpoints = {
   graph: '/api/graph/pulse',
@@ -62,16 +75,24 @@ const endpoints = {
   health: '/api/health',
 } as const;
 
-async function get<K extends keyof typeof endpoints>(key: K, signal: AbortSignal): Promise<Engine[K]> {
-  const response = await fetch(endpoints[key], { cache: 'no-store', signal });
-  if (response.status === 404) return null;
+async function get<K extends keyof typeof endpoints>(key: K, signal: AbortSignal, token = ''): Promise<Engine[K]> {
+  const response = await fetch(endpoints[key], {
+    cache: 'no-store', signal, headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (response.status === 404 && key !== 'portfolio') return null;
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  return response.json();
+  const data = await response.json();
+  if (key === 'portfolio' && (!data || !Array.isArray(data.accounts) || !Array.isArray(data.positions)
+    || !Array.isArray(data.orders) || !Array.isArray(data.fills) || !Array.isArray(data.decisions) || !data.controls)) {
+    throw new Error('Invalid portfolio response');
+  }
+  return data;
 }
 
-export function useEngine(demo: boolean) {
+export function useEngine(demo: boolean, token: string) {
   const [engine, setEngine] = useState<Engine>(empty);
   const controlVersion = useRef(0);
+  const requestToken = useRef(token);
   const setControls = useCallback((controls: Controls) => {
     controlVersion.current++;
     setEngine(previous => previous.portfolio
@@ -81,6 +102,10 @@ export function useEngine(demo: boolean) {
 
   useEffect(() => {
     if (demo) return;
+    if (requestToken.current !== token) {
+      requestToken.current = token;
+      setEngine(previous => ({ ...previous, portfolio: null, portfolioSync: empty.portfolioSync }));
+    }
     const owner = new AbortController();
     let next: ReturnType<typeof setTimeout>;
     async function refresh() {
@@ -91,19 +116,35 @@ export function useEngine(demo: boolean) {
       const [graph, dashboard, portfolio, research, health] = await Promise.allSettled([
         get('graph', signal),
         settings?.mode === 'portfolio_only' ? null : get('dashboard', signal),
-        settings?.portfolio_enabled === false ? null : get('portfolio', signal),
+        settings?.portfolio_enabled === false ? null : get('portfolio', signal, token),
         get('research', signal), get('health', signal),
       ]);
       if (owner.signal.aborted) return;
-      setEngine(previous => ({
-        graph: graph.status === 'fulfilled' && graph.value?.mode !== 'demo' ? graph.value : previous.graph,
-        dashboard: dashboard.status === 'fulfilled' ? dashboard.value : previous.dashboard,
-        portfolio: portfolio.status === 'fulfilled' && version === controlVersion.current ? portfolio.value : previous.portfolio,
-        research: research.status === 'fulfilled' ? research.value : previous.research,
-        settings: settings === undefined ? previous.settings : settings,
-        health: health.status === 'fulfilled' ? health.value : null,
-        loaded: true,
-      }));
+      setEngine(previous => {
+        const denial = portfolio.status === 'rejected' && ['HTTP 401', 'HTTP 403'].includes(portfolio.reason?.message);
+        const snapshot = portfolio.status === 'fulfilled' ? portfolio.value : null;
+        const asOf = snapshot?.as_of ?? new Date().toISOString();
+        const stale = snapshot?.last_execution_at === null || (snapshot?.last_execution_at &&
+          Date.parse(asOf) - Date.parse(snapshot.last_execution_at) > 20_000);
+        const portfolioSync: Engine['portfolioSync'] = snapshot ?
+          { status: stale ? 'stale' : 'ready', asOf: stale ? snapshot.last_execution_at ?? null : asOf }
+          : denial ? { status: 'unauthorized', asOf: null }
+          : settings?.portfolio_enabled === false ? { status: 'disabled', asOf: null }
+          : { status: 'error', asOf: previous.portfolioSync.asOf };
+        return {
+          graph: graph.status === 'fulfilled' && graph.value?.mode !== 'demo' ? graph.value : previous.graph,
+          dashboard: dashboard.status === 'fulfilled' ? dashboard.value : previous.dashboard,
+          portfolio: denial || portfolioSync.status === 'disabled' ? null : snapshot ? {
+            ...snapshot,
+            controls: version === controlVersion.current ? snapshot.controls : previous.portfolio?.controls ?? snapshot.controls,
+          } : previous.portfolio,
+          portfolioSync,
+          research: research.status === 'fulfilled' ? research.value : previous.research,
+          settings: settings === undefined ? previous.settings : settings,
+          health: health.status === 'fulfilled' ? health.value : null,
+          loaded: true,
+        };
+      });
       next = setTimeout(refresh, 5000);
     }
     void refresh();
@@ -111,7 +152,7 @@ export function useEngine(demo: boolean) {
       owner.abort();
       clearTimeout(next);
     };
-  }, [demo]);
+  }, [demo, token]);
 
   return { engine, setControls };
 }

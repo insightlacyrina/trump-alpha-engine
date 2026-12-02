@@ -12,6 +12,9 @@ class Settings(BaseSettings):
     data_dir: Path = Path(".data")
     bus_backend: str = "kafka"
     kafka_bootstrap: str = "127.0.0.1:19092"
+    kafka_engine_password: SecretStr = SecretStr("")
+    kafka_portfolio_password: SecretStr = SecretStr("")
+    kafka_allow_plaintext: bool = False
     redis_url: str = "redis://127.0.0.1:6379/0"
     qdrant_location: str = "http://127.0.0.1:6333"
 
@@ -67,14 +70,23 @@ class Settings(BaseSettings):
     portfolio_min_cash_fraction: Decimal = Field(Decimal(0), ge=0, le=1)
     portfolio_trailing_stop_fraction: Decimal = Field(Decimal(0), ge=0, lt=1)
     portfolio_benchmark_circuit_fraction: Decimal = Field(Decimal(0), ge=0, lt=1)
-    portfolio_benchmark_window_seconds: int = Field(60, ge=1, le=300)
-    portfolio_max_spread_fraction: Decimal = Field(Decimal(".015"), gt=0, le=1)
+    portfolio_benchmark_window_seconds: int = Field(60, ge=10, le=300)
+    portfolio_max_spread_fraction: Decimal = Field(Decimal(".015"), gt=0, lt=1)
     portfolio_symbol_initial_margin: dict[str, Decimal] = Field(default_factory=dict)
     portfolio_symbol_maintenance_margin: dict[str, Decimal] = Field(default_factory=dict)
     portfolio_symbol_limit: Decimal = Field(Decimal("0.50"), gt=0, le=10)
     portfolio_sector_limit: Decimal = Field(Decimal("0.80"), gt=0, le=10)
     portfolio_maintenance_ratio: Decimal = Field(Decimal("0.25"), gt=0, le=1)
     portfolio_drawdown_limit: Decimal = Field(Decimal("0.35"), ge=0, le=1)
+    portfolio_risk_warning_drawdown: Decimal = Field(Decimal(".20"), gt=0, lt=1)
+    portfolio_recovery_max_gross: Decimal = Field(Decimal(".25"), gt=0, le=1)
+    portfolio_recovery_loss_limit: Decimal = Field(Decimal(".05"), gt=0, lt=1)
+    portfolio_risk_approval_token: SecretStr = SecretStr("")
+    portfolio_surprise_enabled: bool = False
+    portfolio_surprise_exploration_enabled: bool = False
+    portfolio_adaptive_fixed_enabled: bool = False
+    portfolio_cash_cny_enabled: bool = False
+    portfolio_daily_levered_spy_enabled: bool = False
     portfolio_max_order_quantity: Decimal = Field(Decimal(10000), gt=0, le=1000000)
     portfolio_base_size: Decimal = Field(Decimal("0.10"), gt=0, le=1)
     portfolio_slippage_bps: Decimal = Field(Decimal(2), ge=0, le=100)
@@ -100,6 +112,13 @@ class Settings(BaseSettings):
         if value not in {"kafka", "sqlite"}:
             raise ValueError("Expected kafka or sqlite")
         return value
+
+    def kafka_options(self, *, read_only: bool = False) -> dict:
+        username = "alpha-portfolio" if read_only else "alpha-engine"
+        password = self.kafka_portfolio_password if read_only else self.kafka_engine_password
+        secret = password.get_secret_value()
+        return {"username": username if secret else "", "password": secret,
+                "allow_plaintext": self.kafka_allow_plaintext}
 
     @property
     def cloud_enabled(self) -> bool:

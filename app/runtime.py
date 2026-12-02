@@ -21,6 +21,7 @@ from app.state import State
 from app.volatility import sync_vix
 from common.config import Settings
 from common.local import LocalModel
+from ingestion.service import CursorStore
 from llm_router.context import OFFICIAL_HOSTS
 from llm_router.provider import MODEL, Gemini
 from llm_router.quota import EASTERN, Limits, QuotaGate
@@ -99,15 +100,17 @@ async def runtime(settings: Settings) -> AsyncIterator[Runtime]:
             quote_source = AlpacaIEXQuotes(client, settings.alpaca_api_key.get_secret_value(),
                                           settings.alpaca_api_secret.get_secret_value())
         quant = QuantEngine(YFinanceMarket(), market_store, quote_source=quote_source)
+        cursors = CursorStore(root / "cursors.sqlite3")
         pipeline = Pipeline(
             state=state, parser=parser, funnel=funnel, graph=graph, vector=history, quant=quant,
             router=Router(gate, provider, local, state.claim_cloud_attempt), client=client, batch_seconds=settings.cloud_batch_seconds,
             cloud_fraction=settings.cloud_fraction_pct, trusted_hosts=approved_hosts, use_bge=has_bge, pit=pit,
+            collector_origin=cursors.contains,
         )
-        bus = (KafkaBus(settings.kafka_bootstrap) if settings.bus_backend == "kafka"
+        bus = (KafkaBus(settings.kafka_bootstrap, **settings.kafka_options()) if settings.bus_backend == "kafka"
                else SQLiteBus(root / "bus.sqlite3"))
         await stack.enter_async_context(bus.start())
-        runner = Runtime(settings, pipeline, bus, Alerts(client, settings), gate, client)
+        runner = Runtime(settings, pipeline, bus, Alerts(client, settings), gate, client, cursors=cursors)
         if settings.portfolio_enabled:
             from app.portfolio_runtime import portfolio_runtime
 
@@ -119,7 +122,7 @@ async def runtime(settings: Settings) -> AsyncIterator[Runtime]:
 
 class Runtime:
     def __init__(self, settings: Settings, pipeline: Pipeline, bus, alerts: Alerts,
-                 gate: QuotaGate, client: httpx.AsyncClient) -> None:
+                 gate: QuotaGate, client: httpx.AsyncClient, *, cursors: CursorStore) -> None:
         self.settings = settings
         self.pipeline = pipeline
         self.state = pipeline.state
@@ -127,6 +130,7 @@ class Runtime:
         self.alerts = alerts
         self.gate = gate
         self.client = client
+        self.cursors = cursors
         self.portfolio = None
         self.tasks: list[asyncio.Task] = []
         self.problems: dict[str, str] = {}
@@ -142,7 +146,7 @@ class Runtime:
             TruthSocialArchive,
             WhiteHouseActions,
         )
-        from ingestion.service import CursorStore, Ingestor
+        from ingestion.service import Ingestor
 
         sources = []
         if self.settings.federal_register_enabled:
@@ -165,7 +169,6 @@ class Runtime:
             sources.append(RSSFeed(
                 self.client, url, trusted_hosts=OFFICIAL_HOSTS | self.pipeline.trusted_hosts,
             ))
-        self.cursors = CursorStore(self.settings.data_dir / "cursors.sqlite3")
         self.ingestor = Ingestor(self.bus, self.cursors)
         self.spawn("broker", self.ingest_bus)
         self.spawn("pipeline", lambda: self.periodic(self.tick, 1))
@@ -204,7 +207,7 @@ class Runtime:
 
     async def ingest_bus(self) -> None:
         async for message in self.bus.messages():
-            await accept_message(self.bus, self.state, message, datetime.now(UTC))
+            await accept_message(self.bus, self.state, message, datetime.now(UTC), collector_origin=self.cursors.contains)
 
     async def periodic(self, job: Callable[[], Awaitable], seconds: int) -> None:
         name = asyncio.current_task().get_name()
@@ -245,15 +248,27 @@ class Runtime:
         now = datetime.now(UTC)
         eastern = now.astimezone(EASTERN)
         date = eastern.date()
-        if not time(12, 45) <= eastern.time() < time(16):
+        if eastern.time() < time(12, 45):
             return
         calendar = exchange_calendars.get_calendar("XNYS")
         if not calendar.is_session(date.isoformat()):
             return
         closing = calendar.session_close(date.isoformat()).to_pydatetime()
+        start = datetime.combine(date, time(), EASTERN)
         if closing - timedelta(minutes=5) <= now < closing:
-            start = datetime.combine(date, time(), EASTERN)
             await self.pipeline.daily_review(date.isoformat(), now, start)
+        elif self.portfolio and now >= closing + timedelta(minutes=1):
+            from portfolio.review import write_private_review
+
+            destination = self.settings.data_dir / "private_reviews" / (date.isoformat() + ".json")
+            if not destination.exists():
+                await write_private_review(
+                    destination, self.portfolio, self.pipeline.router, start, closing,
+                    historical=self.pipeline.quant.performance(), quality={
+                        "sources": self.ingestor.health.copy(), "portfolio": self.portfolio.health.copy(),
+                        "pipeline": self.state.status(),
+                    },
+                )
 
     async def dashboard(self) -> dict:
         quota = {"model": MODEL, "configured": self.settings.cloud_enabled, "ledger": "local_reservations"}

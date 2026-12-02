@@ -92,6 +92,13 @@ class Funnel:
                 CREATE INDEX IF NOT EXISTS seen_url ON seen(url_hash);
                 CREATE INDEX IF NOT EXISTS seen_text ON seen(text_hash);
             """)
+            if "document_stage" not in {row["name"] for row in db.execute("PRAGMA table_info(seen)")}:
+                db.execute("ALTER TABLE seen ADD COLUMN document_stage TEXT NOT NULL DEFAULT ''")
+                db.execute("""UPDATE seen SET document_stage=CASE
+                    WHEN instr(id, ':public_inspection')>0 THEN 'public_inspection'
+                    WHEN instr(id, ':published')>0 THEN 'published'
+                    ELSE '' END""")
+            db.execute("CREATE INDEX IF NOT EXISTS seen_document_stage ON seen(document_key, document_stage)")
 
     def connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, timeout=5)
@@ -124,10 +131,16 @@ class Funnel:
         simhash = signature(tokens)
         metadata = event.metadata
         doc = str(metadata.get("document_key") or "")
+        stage = str(metadata.get("document_stage") or "")
+        revised = bool(metadata.get("clause_diff") or metadata.get("revision_of") or metadata.get("correction_document_keys"))
         primary = bool(metadata.get("public_verified") and event.topic in {"raw.policy", "raw.sec"})
         occurred = event.published_at.timestamp()
         cutoff = occurred - timedelta(days=3).total_seconds()
         with closing(self.connect()) as db:
+            finalized = stage == "public_inspection" and primary and bool(doc) and db.execute(
+                "SELECT 1 FROM seen WHERE document_key=? AND document_stage='published' AND authoritative=1 LIMIT 1",
+                (doc,),
+            ).fetchone() is not None
             exact = db.execute("""
                 SELECT * FROM seen WHERE duplicate=0 AND (url_hash=? OR text_hash=?)
                 AND occurred <= ? ORDER BY occurred DESC LIMIT 64
@@ -140,15 +153,19 @@ class Funnel:
         def comparable(row: sqlite3.Row) -> bool:
             if primary and not row["authoritative"]:
                 return False
+            if doc and doc == row["document_key"] and stage == "published" and row["document_stage"] == "public_inspection":
+                return False
             return not (doc and row["document_key"] and doc != row["document_key"]
                         and primary and row["authoritative"])
 
         vector = None
-        if any(comparable(row) and (not metadata.get("clause_diff") or row["text_hash"] == hash_text)
+        if finalized:
+            decision = Disposition(None, True, "superseded_inspection")
+        elif any(comparable(row) and (not revised or row["text_hash"] == hash_text)
                for row in exact):
             decision = Disposition(None, True, "exact_duplicate")
         elif len(tokens) >= 18 and any(
-            comparable(row) and not metadata.get("clause_diff")
+            comparable(row) and not revised
             and (int(row["signature"], 16) ^ simhash).bit_count() <= 3 for row in nearby
         ):
             decision = Disposition(None, True, "simhash_duplicate")
@@ -159,7 +176,7 @@ class Funnel:
             if themes or entities or primary:
                 vector = await self.embed(content)
             semantic_duplicate = vector is not None and any(
-                comparable(row) and row["vector"] and not metadata.get("clause_diff")
+                comparable(row) and row["vector"] and not revised
                 and sum(a * b for a, b in zip(vector, struct.unpack("<384f", row["vector"]), strict=True)) >= .94
                 for row in nearby
             )
@@ -168,10 +185,12 @@ class Funnel:
             else:
                 decision = await self.classify(event, content, themes, entities, allow_local_reasoning=allow_local_reasoning)
         with closing(self.connect()) as db, db:
-            db.execute("INSERT INTO seen VALUES (?,?,?,?,?,?,?,?,?,?,?)", (
+            db.execute("""INSERT INTO seen
+                (id,url_hash,text_hash,signature,vector,occurred,document_key,authoritative,duplicate,reason,signal,document_stage)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (
                 event.id, hash_url, hash_text, format(simhash, "016x"),
                 struct.pack("<384f", *vector) if vector else None, occurred, doc, int(primary),
-                int(decision.duplicate), decision.reason, decision.signal.model_dump_json() if decision.signal else None,
+                int(decision.duplicate), decision.reason, decision.signal.model_dump_json() if decision.signal else None, stage,
             ))
         return decision
 
@@ -197,7 +216,8 @@ class Funnel:
         if scores:
             relevance = min(1., relevance + .10 * (1 - scores.get("neutral", 1.)))
         p0 = verified and bool(themes) and binding and stage == "published"
-        if p0 or (event.priority == "P0" and verified and (binding or event.metadata.get("transcribed"))):
+        preliminary = stage == "public_inspection"
+        if p0 or (not preliminary and event.priority == "P0" and verified and (binding or event.metadata.get("transcribed"))):
             priority = "P0"
         elif (themes and (binding or verified)) or sec:
             priority = "P1"
@@ -223,7 +243,7 @@ class Funnel:
             else:
                 if p0:
                     selection = proposed.model_copy(update={"priority": "P0", "substantive_policy": True})
-                elif proposed.priority == "P0" and (not verified or not binding):
+                elif proposed.priority == "P0" and (preliminary or not verified or not binding):
                     selection = proposed.model_copy(update={"priority": "P1"})
                 else:
                     selection = proposed

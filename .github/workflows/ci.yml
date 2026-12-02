@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  locked:
+    name: Locked dependencies / Python ${{ matrix.python }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.10"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install Redis for Lua tests
+        run: sudo apt-get update && sudo apt-get install -y redis-server
+      - run: uv python install ${{ matrix.python }}
+      - run: uv lock --check
+      - run: make frontend
+      - run: uv sync --locked --all-extras --python ${{ matrix.python }}
+      - run: uv run --no-sync pytest -q
+      - name: Offline pipeline and portfolio smoke
+        run: |
+          uv run --no-sync python -m app.cli dry-run
+          uv run --no-sync python -m app.cli portfolio-replay
+      - name: Verify packaged runtime and dashboard files
+        if: matrix.python == '3.13'
+        run: |
+          uv build
+          uv run --no-sync python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          wheel, = Path("dist").glob("*.whl")
+          with ZipFile(wheel) as archive:
+              files = set(archive.namelist())
+              required = {"app/static/dist/index.html", "app/fixtures/eo14257.txt", "llm_router/quota.lua"}
+              assert required <= files, sorted(required - files)
+              assert any(p.startswith("app/static/dist/assets/") and p.endswith(".js") for p in files)
+              assert ".env" not in files
+          PY
+
+  minimum:
+    name: Minimum direct dependencies / Python 3.11.5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.10"
+      - name: Install Redis for Lua tests
+        run: sudo apt-get update && sudo apt-get install -y redis-server
+      - run: uv python install 3.11.5
+      - name: Resolve and exercise declared dependency floors
+        run: |
+          uv venv --python 3.11.5 .venv
+          uv pip compile pyproject.toml --extra dev --extra local --extra media --resolution lowest-direct \
+            --python-version 3.11.5 --only-binary :all: -o "$RUNNER_TEMP/minimum.txt"
+          uv pip sync "$RUNNER_TEMP/minimum.txt"
+          .venv/bin/python -m pytest -q

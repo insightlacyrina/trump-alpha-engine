@@ -100,13 +100,15 @@ async def run_dry_run() -> dict:
         stack.callback(history.close)
         market = MarketStore(path / "market.duckdb")
         stack.callback(market.close)
+        receipt_at = START
         model = ReplayModel()
         async with (httpx.AsyncClient(transport=httpx.MockTransport(no_network)) as client,
                     Redis() as redis, SQLiteBus(path / "bus.sqlite3").start() as bus):
             pipeline = Pipeline(
                 state=state, parser=Parser(path / "versions.sqlite3", client),
                 funnel=Funnel(path / "funnel.sqlite3"), graph=graph, vector=history,
-                quant=QuantEngine(ReplayPrices(), market), router=Router(QuotaGate(redis, "dry-run", Limits(0, 0, 0)),
+                quant=QuantEngine(ReplayPrices(), market, receipt_clock=lambda: receipt_at),
+                router=Router(QuotaGate(redis, "dry-run", Limits(0, 0, 0)),
                                                                           None, model),
                 client=client, batch_seconds=1, cloud_fraction=5, trusted_hosts=set(),
                 use_bge=False, use_network=False, replay=True,
@@ -116,12 +118,14 @@ async def run_dry_run() -> dict:
             for msg in bus.unread():
                 await accept_message(bus, state, msg, START)
             await pipeline.tick(START)
-            await pipeline.tick(START + timedelta(seconds=2))
+            receipt_at = START + timedelta(seconds=2)
+            await pipeline.tick(receipt_at)
             stored = state.recent()
             if not stored:
                 raise RuntimeError("Dry-run produced no completed result")
             result = stored[0]
             followup = datetime(2025, 4, 14, 21, tzinfo=UTC)
+            receipt_at = followup
             await pipeline.quant.observe_due(now=followup)
             topics = []
             for row in state.outgoing(followup):

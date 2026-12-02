@@ -59,9 +59,11 @@ def allocate(
     return Allocation(min(cap, max(ZERO, opportunity * scale)), "cost_and_volatility_risk_budget")
 
 
-def proposal_expectancy(payload: dict, symbol: str, horizon: str, short: bool, spread: Decimal):
+def proposal_expectancy(
+    payload: dict, symbol: str, horizon: str, short: bool, spread: Decimal, *, observed_at: datetime | None = None,
+):
     net, independent, volatility = proposal_net(
-        payload, symbol, horizon, "short" if short else "long", float(spread)
+        payload, symbol, horizon, "short" if short else "long", float(spread), observed_at=observed_at
     )
     return (
         decimal(net) if net is not None else None,

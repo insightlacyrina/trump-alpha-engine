@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import logging
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
@@ -21,6 +22,30 @@ from common.models import RawEvent
 
 STATIC = Path(__file__).parent / "static"
 LOGGER = logging.getLogger(__name__)
+_PUBLIC_PORTFOLIO_HEALTH = {
+    "fx", "execution", "consumer", "backup", "corporate_actions", "research_registry", "stream",
+    "quote_archive", "execution_archive", "subscriptions", "financing", "proposal_queue", "paper_reconciliation",
+}
+
+
+def portfolio_health(portfolio, enabled: bool) -> dict:
+    last = getattr(portfolio, "last_execution_at", None)
+    health = portfolio.health if portfolio else {}
+    problems = {key: value.split(":", 1)[0] for key, value in health.items() if key in _PUBLIC_PORTFOLIO_HEALTH}
+    if health.keys() - _PUBLIC_PORTFOLIO_HEALTH:
+        problems["accounts"] = "execution_degraded"
+    status = "disabled"
+    if enabled:
+        if portfolio is None or last is None:
+            status = "starting"
+        else:
+            stale = datetime.now(UTC) - last > timedelta(seconds=30)
+            status = "degraded" if stale or problems else "ready"
+            if stale:
+                problems["execution"] = "execution_stale"
+    return {"portfolio_status": status, "portfolio_last_execution_at": last,
+            "portfolio_tasks": sum(not task.done() for task in portfolio.tasks) if portfolio else 0,
+            "portfolio_problems": problems}
 
 
 class WebhookNews(BaseModel):
@@ -58,7 +83,7 @@ def create_app(settings: Settings | None = None, *, portfolio_only: bool = False
             api.state.runner = runner
             yield
 
-    app = FastAPI(title="Trump Alpha Engine", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="Trump Alpha Engine", version="0.2.1", lifespan=lifespan)
     frontend = STATIC / "dist"
     frontend_assets = StaticFiles(directory=frontend / "assets", check_dir=False)
 
@@ -132,19 +157,20 @@ def create_app(settings: Settings | None = None, *, portfolio_only: bool = False
         @app.get("/api/health")
         async def isolated_health(request: Request) -> dict:
             portfolio = request.app.state.portfolio
-            return {"status": "degraded" if portfolio.health else "ready", "bus": settings.bus_backend,
-                    "portfolio_tasks": sum(not task.done() for task in portfolio.tasks),
-                    "portfolio_problems": portfolio.health.copy()}
+            book_health = portfolio_health(portfolio, True)
+            return {"status": "ready" if book_health["portfolio_status"] == "ready" else "degraded",
+                    "bus": settings.bus_backend, **book_health}
         return app
 
     @app.get("/api/health")
     async def health(request: Request) -> dict:
         runner = request.app.state.runner
         portfolio = runner.portfolio
-        return {"status": "degraded" if runner.problems else "ready", "bus": settings.bus_backend,
+        book_health = portfolio_health(portfolio, settings.portfolio_enabled)
+        return {"status": "degraded" if runner.problems or book_health["portfolio_status"] in {"starting", "degraded"}
+                else "ready", "bus": settings.bus_backend,
                 "active_tasks": sum(not task.done() for task in runner.tasks), "problems": runner.problems.copy(),
-                "portfolio_tasks": sum(not task.done() for task in portfolio.tasks) if portfolio else 0,
-                "portfolio_problems": portfolio.health.copy() if portfolio else {}}
+                **book_health}
 
     @app.get("/api/dashboard")
     async def dashboard(request: Request) -> dict:
@@ -172,7 +198,7 @@ def create_app(settings: Settings | None = None, *, portfolio_only: bool = False
         except ValidationError:
             raise HTTPException(422, "Invalid news event") from None
         runner = request.app.state.runner
-        await runner.bus.publish(event.topic, event.id, event.model_dump(mode="json"))
+        await runner.ingestor.publish(event)
         return {"id": event.id, "accepted": True}
 
     return app

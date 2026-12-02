@@ -33,20 +33,23 @@ function initialTheme(): Theme {
   }
 }
 
-function Workspace({ demo, runtime }: { demo: boolean; runtime: ReturnType<typeof useEngine> }) {
+function Workspace({ demo, runtime, token, setToken }: {
+  demo: boolean; runtime: ReturnType<typeof useEngine>; token: string; setToken: (value: string) => void;
+}) {
   const { engine, setControls } = runtime;
   const { clear, stackSize, workspaceStyle } = useHypertext();
   const [route, setRoute] = useState(locationRoute);
   const [theme, setTheme] = useState(initialTheme);
-  const [token, setToken] = useState('');
   const [demoControls, setDemoControls] = useState<Controls>({ paused: false, cancel: false, flatten: false });
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState('');
   const busy = useRef(false);
   const controls = demo ? demoControls : engine.portfolio?.controls ?? null;
   const quota = quotaLabel(engine.dashboard, demo);
-  const status = demo ? '预览' : engine.health?.status === 'ready' ? '实时'
-    : engine.health?.status === 'degraded' ? '降级' : engine.loaded ? '离线' : '连接中';
+  const portfolioStatus = { loading: '连接中', disabled: '未启用', unauthorized: '待鉴权', error: '连接中断', stale: '数据滞后', ready: null };
+  const status = demo ? '预览' : (route === '/portfolio' && portfolioStatus[engine.portfolioSync.status]) ||
+    (engine.health?.status === 'ready' ? '实时'
+    : engine.health?.status === 'degraded' ? '降级' : engine.loaded ? '离线' : '连接中');
 
   const href = (path: Route) => `${path}${demo ? '?demo=1' : ''}`;
   function navigate(path: Route, event: MouseEvent<HTMLAnchorElement>) {
@@ -136,7 +139,8 @@ function Workspace({ demo, runtime }: { demo: boolean; runtime: ReturnType<typeo
 
 export function App() {
   const demo = new URLSearchParams(location.search).get('demo') === '1';
-  const runtime = useEngine(demo);
+  const [token, setToken] = useState('');
+  const runtime = useEngine(demo, token.trim());
   const entities = useMemo(() => demo ? previewEntities : engineEntities(runtime.engine), [demo, runtime.engine]);
-  return <HypertextProvider entities={entities}><Workspace demo={demo} runtime={runtime} /></HypertextProvider>;
+  return <HypertextProvider entities={entities}><Workspace demo={demo} runtime={runtime} token={token} setToken={setToken} /></HypertextProvider>;
 }

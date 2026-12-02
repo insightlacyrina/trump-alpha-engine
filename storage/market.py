@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,7 +22,7 @@ CREATE TABLE IF NOT EXISTS market_snapshots(
     timestamp TIMESTAMP NOT NULL,
     available_at TIMESTAMP NOT NULL,
     open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE NOT NULL,
-    volume DOUBLE, source VARCHAR,
+    volume DOUBLE, source VARCHAR, received_at TIMESTAMP,
     PRIMARY KEY(symbol, timestamp, available_at)
 );
 CREATE TABLE IF NOT EXISTS event_studies(
@@ -31,6 +32,7 @@ CREATE TABLE IF NOT EXISTS event_studies(
     car_1h DOUBLE, car_1d DOUBLE, car_5d DOUBLE,
     available_1h TIMESTAMP, available_1d TIMESTAMP, available_5d TIMESTAMP,
     benchmark VARCHAR, methodology VARCHAR, tags VARCHAR[],
+    verified_1h JSON, verified_1d JSON, verified_5d JSON,
     PRIMARY KEY(event_id, ticker)
 );
 CREATE TABLE IF NOT EXISTS iv_baselines(
@@ -121,6 +123,9 @@ class MarketStore:
         self._lock = RLock()
         self._conn = duckdb.connect(str(path), config={"threads": 2, "memory_limit": memory_limit})
         self._conn.execute(_DDL)
+        self._conn.execute("ALTER TABLE market_snapshots ADD COLUMN IF NOT EXISTS received_at TIMESTAMP")
+        for horizon in _HORIZONS:
+            self._conn.execute(f"ALTER TABLE event_studies ADD COLUMN IF NOT EXISTS verified_{horizon} JSON")
 
     def _rows(self, sql: str, params: list | None = None) -> list[dict]:
         with self._lock:
@@ -133,11 +138,13 @@ class MarketStore:
 
     def write_quotes(self, rows: Iterable[dict]) -> None:
         latest = []
+        ingested_at = datetime.now(UTC)
         for row in rows:
             timestamp = _db_time(row["timestamp"])
-            available_at = _db_time(row["available_at"]) if row.get("available_at") else timestamp
-            if available_at < timestamp:
-                raise ValueError("Quote availability precedes the timestamp")
+            received_at = _db_time(row.get("received_at") or row.get("available_at") or ingested_at)
+            available_at = _db_time(row.get("available_at") or received_at.replace(tzinfo=UTC))
+            if not timestamp <= received_at <= available_at:
+                raise ValueError("Quote times must be chronological: bar end, receipt, availability")
             latest.append(
                 [
                     row["symbol"].upper(),
@@ -149,6 +156,7 @@ class MarketStore:
                     row["close"],
                     row.get("volume"),
                     row.get("source"),
+                    received_at,
                 ]
             )
         if not latest:
@@ -156,14 +164,23 @@ class MarketStore:
         with self._lock:
             self._conn.execute("BEGIN TRANSACTION")
             try:
-                self._conn.executemany(
+                self._conn.execute(
                     """
-                    INSERT INTO market_snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT DO UPDATE SET open = excluded.open, high = excluded.high,
-                        low = excluded.low, close = excluded.close, volume = excluded.volume,
-                        source = excluded.source
+                    INSERT INTO market_snapshots
+                    WITH batch AS (
+                        SELECT unnest(?) AS symbol, unnest(?) AS timestamp, unnest(?) AS available_at,
+                            unnest(?) AS open, unnest(?) AS high, unnest(?) AS low, unnest(?) AS close,
+                            unnest(?) AS volume, unnest(?) AS source, unnest(?) AS received_at
+                    ), verified AS (
+                        SELECT * FROM market_snapshots WHERE received_at IS NOT NULL
+                    )
+                    SELECT b.* FROM batch b ASOF LEFT JOIN verified v
+                        ON b.symbol=v.symbol AND b.timestamp=v.timestamp AND b.available_at>=v.available_at
+                    WHERE v.symbol IS NULL OR (b.open,b.high,b.low,b.close,b.volume,b.source)
+                        IS DISTINCT FROM (v.open,v.high,v.low,v.close,v.volume,v.source)
+                    ON CONFLICT DO NOTHING
                     """,
-                    latest,
+                    [list(column) for column in zip(*latest, strict=True)],
                 )
                 self._conn.execute("COMMIT")
             except Exception:
@@ -173,6 +190,23 @@ class MarketStore:
     def put_snapshots(self, bars: Iterable[dict]) -> None:
         self.write_quotes(bars)
 
+    def quote_bars(self, tickers: Iterable[str], start: datetime, end: datetime, *, as_of: datetime) -> list[dict]:
+        tickers = sorted({ticker.upper() for ticker in tickers})
+        if not tickers:
+            return []
+        return self._rows(
+            """
+            SELECT * FROM market_snapshots
+            WHERE symbol IN (SELECT unnest(?)) AND timestamp BETWEEN ? AND ?
+                AND received_at IS NOT NULL AND available_at <= ?
+            QUALIFY row_number() OVER (
+                PARTITION BY symbol, timestamp ORDER BY available_at DESC
+            ) = 1
+            ORDER BY timestamp, symbol
+            """,
+            [tickers, _db_time(start), _db_time(end), _db_time(as_of)],
+        )
+
     def latest_quotes(self, tickers: Iterable[str], as_of: datetime | str | None = None) -> list[dict]:
         tickers = sorted({ticker.upper() for ticker in tickers})
         if not tickers:
@@ -181,7 +215,7 @@ class MarketStore:
         return self._rows(
             """
             SELECT * FROM market_snapshots
-            WHERE symbol IN (SELECT unnest(?)) AND timestamp <= ? AND available_at <= ?
+            WHERE symbol IN (SELECT unnest(?)) AND timestamp <= ? AND available_at <= ? AND received_at IS NOT NULL
             QUALIFY row_number() OVER (
                 PARTITION BY symbol ORDER BY timestamp DESC, available_at DESC
             ) = 1
@@ -206,6 +240,7 @@ class MarketStore:
         available_1h: datetime | str | None = None,
         available_1d: datetime | str | None = None,
         available_5d: datetime | str | None = None,
+        coverage: dict[str, dict] | None = None,
     ) -> None:
         occurred_at = _utc(occurred_at)
         available_at = _utc(available_at) if available_at is not None else datetime.now(UTC)
@@ -217,10 +252,31 @@ class MarketStore:
         ]
         if any(observed is not None and observed < occurred_at for observed in availability):
             raise ValueError("CAR availability precedes the event")
+        proofs = []
+        for horizon, car, known in zip(_HORIZONS, cars, availability, strict=True):
+            proof = (coverage or {}).get(horizon)
+            if proof is None:
+                proofs.append(None)
+                continue
+            baseline = _utc(proof["baseline_at"])
+            exit_at = _utc(proof["exit_at"])
+            received = _utc(proof["received_at"])
+            count = proof["expected_bars"]
+            if (
+                known is None or not math.isfinite(car) or not proof.get("source") or not benchmark or not methodology
+                or type(count) is not int or count < 2 or proof.get("missing_paired_bars") != 0
+                or not baseline < occurred_at <= exit_at <= received <= known
+            ):
+                raise ValueError("Verified CAR requires complete paired coverage and acquisition provenance")
+            proofs.append(_payload(
+                {"baseline_at": baseline, "exit_at": exit_at, "received_at": received, "available_at": known,
+                 "expected_bars": count, "source": proof["source"], "car": car, "methodology": methodology},
+                ("baseline_at", "exit_at", "received_at", "available_at"),
+            ))
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO event_studies VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO event_studies VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT DO UPDATE SET
                     car_1h = coalesce(event_studies.car_1h, excluded.car_1h),
                     car_1d = coalesce(event_studies.car_1d, excluded.car_1d),
@@ -230,7 +286,10 @@ class MarketStore:
                     available_5d = coalesce(event_studies.available_5d, excluded.available_5d),
                     benchmark = coalesce(event_studies.benchmark, excluded.benchmark),
                     methodology = coalesce(event_studies.methodology, excluded.methodology),
-                    tags = coalesce(event_studies.tags, excluded.tags)
+                    tags = coalesce(event_studies.tags, excluded.tags),
+                    verified_1h = coalesce(event_studies.verified_1h, excluded.verified_1h),
+                    verified_1d = coalesce(event_studies.verified_1d, excluded.verified_1d),
+                    verified_5d = coalesce(event_studies.verified_5d, excluded.verified_5d)
                 """,
                 [
                     event_id,
@@ -241,6 +300,7 @@ class MarketStore:
                     benchmark,
                     methodology,
                     sorted(set(tags)) if tags is not None else None,
+                    *proofs,
                 ],
             )
 
@@ -252,22 +312,31 @@ class MarketStore:
         limit: int | None = None,
     ) -> list[dict]:
         limit_clause = "LIMIT ?" if limit is not None else ""
+        qualified = ", ".join(
+            f"CASE WHEN (verified_{horizon}->>'available_at')::TIMESTAMP <= ? "
+            f"THEN verified_{horizon} END AS known_{horizon}"
+            for horizon in _HORIZONS
+        )
+        columns = ", ".join(
+            f"(known_{horizon}->>'car')::DOUBLE AS car_{horizon}, "
+            f"(known_{horizon}->>'available_at')::TIMESTAMP AS available_{horizon}"
+            for horizon in _HORIZONS
+        )
         return self._rows(
             f"""
-            SELECT event_id, ticker, occurred_at, benchmark, methodology, tags,
-                CASE WHEN available_1h <= ? THEN car_1h END AS car_1h,
-                CASE WHEN available_1d <= ? THEN car_1d END AS car_1d,
-                CASE WHEN available_5d <= ? THEN car_5d END AS car_5d,
-                CASE WHEN available_1h <= ? THEN available_1h END AS available_1h,
-                CASE WHEN available_1d <= ? THEN available_1d END AS available_1d,
-                CASE WHEN available_5d <= ? THEN available_5d END AS available_5d
-            FROM event_studies
-            WHERE occurred_at < ? AND (available_1h <= ? OR available_1d <= ? OR available_5d <= ?)
-                AND ({extra_condition})
+            WITH known AS (
+                SELECT event_id, ticker, occurred_at, benchmark, tags, {qualified}
+                FROM event_studies
+                WHERE occurred_at < ?
+            )
+            SELECT event_id, ticker, occurred_at, benchmark, tags, {columns},
+                coalesce(known_1h->>'methodology', known_1d->>'methodology', known_5d->>'methodology') AS methodology
+            FROM known
+            WHERE (known_1h IS NOT NULL OR known_1d IS NOT NULL OR known_5d IS NOT NULL) AND ({extra_condition})
             ORDER BY occurred_at DESC, event_id, ticker
             {limit_clause}
             """,
-            [*[_db_time(cutoff)] * 10, *params, *([limit] if limit is not None else [])],
+            [*[_db_time(cutoff)] * 4, *params, *([limit] if limit is not None else [])],
         )
 
     def event_studies(self, event_ids: Iterable[str], as_of: datetime | str | None = None) -> list[dict]:

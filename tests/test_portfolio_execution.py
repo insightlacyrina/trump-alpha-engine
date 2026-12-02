@@ -372,3 +372,127 @@ async def test_opening_gap_uses_last_complete_prior_close_mark(account):
     assert (
         report["risk"]["A"]["opening_gap_usd_return"] == (baseline.equity_usd - 50) / baseline.equity_usd - 1
     )
+
+
+async def test_drawdown_recovery_requires_approval_and_preserves_high_water(account):
+    quotes = Quotes()
+    broker = ShadowBroker(slippage_bps=Decimal(0))
+    limits = RiskLimits(max_drawdown=Decimal(".35"), max_symbol=Decimal(1), max_sector=Decimal(2))
+    engine = PortfolioEngine(account, quotes, broker, risk=limits)
+    seed = order(quantity=Decimal(14))
+    account.reserve_order(seed)
+    account.apply_fill(seed.order_id, "seed-drawdown", seed.quantity, Decimal(100), START)
+    account.mark("A", {"SPY": Decimal(100)}, FX, START)
+
+    warning = START + timedelta(minutes=1)
+    quotes.update(warning, bid=75, ask=75)
+    await engine.tick(warning, FX)
+    assert account.risk_state("A").state == "DE_RISK"
+    halted = warning + timedelta(minutes=1)
+    quotes.update(halted, bid=60, ask=60)
+    await engine.tick(halted, FX)
+    assert account.risk_state("A").state == "HALTED"
+    assert account.orders("A", {"pending"})[0].reduce_only
+
+    restarted = PortfolioLedger(account.path)
+    try:
+        recovered_engine = PortfolioEngine(restarted, quotes, broker, risk=limits)
+        stale = halted + timedelta(minutes=1)
+        await recovered_engine.tick(stale, FX)
+        assert restarted.risk_state("A").state == "HALTED"
+        assert len(restarted.fills("A")) == 1
+        assert restarted.positions("A")[0].quantity == 14
+        quotes.update(stale, bid=60, ask=60, size=100)
+        await recovered_engine.tick(stale, FX)
+        await recovered_engine.tick(stale + timedelta(seconds=1), FX)
+        assert not restarted.positions("A")
+        assert restarted.risk_state("A").state == "REVIEW"
+        assert restarted.latest_mark("A").high_water_equity_cny == 10000
+        with pytest.raises(ExecutionRejected, match="account_risk_review"):
+            await recovered_engine.submit(order(stale, order_id="before-review", quantity=Decimal(1)), stale, FX)
+
+        review = stale + timedelta(seconds=2)
+        quotes.update(review, bid=100, ask=100, size=100)
+        state = recovered_engine.approve_recovery("A", review, reviewer="owner", reason="Risk report reviewed", fx=FX)
+        assert state.state == "RECOVERY"
+        with pytest.raises(ExecutionRejected, match="maximum_gross_leverage"):
+            await recovered_engine.submit(order(review, order_id="too-big", quantity=Decimal(4)), review, FX)
+        await recovered_engine.submit(order(review, order_id="review-order", quantity=Decimal(2)), review, FX)
+        fresh = review + timedelta(seconds=1)
+        quotes.update(fresh, bid=100, ask=100)
+        await recovered_engine.tick(fresh, FX)
+        quote_gap = fresh + timedelta(minutes=1)
+        quotes.update(quote_gap, bid=50, ask=50)
+        await recovered_engine.tick(quote_gap, FX)
+        assert restarted.risk_state("A").reason == "recovery_loss_limit"
+        assert [row.details["state"] for row in restarted.journal("A", category="risk_state")] == [
+            "DE_RISK", "HALTED", "REVIEW", "RECOVERY", "HALTED",
+        ]
+    finally:
+        restarted.close()
+
+
+async def test_insolvency_keeps_negative_nav_and_cannot_be_approved(account):
+    quotes = Quotes()
+    seed = order(quantity=Decimal(-10), leverage=Decimal(2))
+    account.reserve_order(seed)
+    account.apply_fill(seed.order_id, "seed-short", seed.quantity, Decimal(100), START)
+    current = START + timedelta(minutes=1)
+    quotes.update(current, bid=299, ask=300)
+    engine = PortfolioEngine(account, quotes, ShadowBroker())
+    await engine.tick(current, FX)
+    assert account.risk_state("A").state == "INSOLVENT"
+    assert account.latest_mark("A").equity_cny < 0
+    with pytest.raises(ExecutionRejected, match="flat account in REVIEW"):
+        engine.approve_recovery("A", current, reviewer="owner", reason="Reviewed", fx=FX)
+
+
+async def test_unknown_remote_cancel_keeps_reserve(account):
+    class DelayedCancel:
+        remote = True
+
+        async def cancel(self, _):
+            return None
+
+    seed = account.reserve_order(order(external_client_id="fixture-external"))
+    account.update_order_broker(seed.order_id, "paper-pending", "new", START)
+    engine = PortfolioEngine(account, Quotes(), DelayedCancel())
+    await engine.cancel(seed.order_id, START + timedelta(seconds=1))
+    after = account.order(seed.order_id)
+    assert after.status == "pending" and after.cancel_requested
+    assert after.reserved_usd == seed.reserved_usd
+
+
+def test_buying_power_accounts_for_buffer_costs_mixed_pending_and_symbol():
+    from portfolio.margin import Exposure, capacity
+
+    engine = PortfolioEngine(None, None, None, risk=RiskLimits(
+        maintenance_buffer=Decimal(".05"), symbol_initial_margin={"AAA": Decimal(".8")},
+    ))
+    empty = capacity((), equity=Decimal(1000), leverage=Decimal(4), rates=engine._rates)
+    assert empty.effective_leverage == Decimal(1) / Decimal(".2625")
+    assert empty.binding == "maintenance_margin_buffer"
+    # Gross notionals remain additive even when the underlying positions have opposite signs.
+    holdings = (Exposure("AAA", "energy", Decimal(300)),
+                Exposure("BBB", "finance", Decimal(200), Decimal(4)),
+                Exposure("CCC", "energy", Decimal(240), Decimal(2)))
+    costs = {"symbol": "AAA", "sector": "energy", "max_symbol": Decimal(".5"), "max_sector": Decimal(".7")}
+    power = capacity(holdings, equity=Decimal(1000), leverage=Decimal(4),
+                     rates=engine._rates, cost_rate=Decimal(".01"), **costs)
+    assert power.projected_exposure == 740 and power.projected_cost == 6
+    assert power.binding == "sector_limit" and power.capacity < 160
+    no_cost = capacity(holdings, equity=Decimal(1000), leverage=Decimal(4), rates=engine._rates, **costs)
+    blocked = capacity(holdings, equity=Decimal(1000), leverage=Decimal(4), rates=engine._rates, marginable=False)
+    assert no_cost.capacity > power.capacity and blocked.effective_leverage == 1
+
+
+async def test_permanent_retirement_is_distinct_from_pause_and_review(account):
+    engine = PortfolioEngine(account, Quotes(), ShadowBroker(), risk=RiskLimits(max_drawdown=Decimal(".35")))
+    retired = engine.retire_account("A", START, reviewer="owner", reason="Retire experiment")
+    engine.set_paused(True)
+    engine.set_paused(False)
+    await engine.tick(START + timedelta(seconds=1), FX)
+    assert account.risk_state("A") == retired
+    assert retired.reason == "operator_permanent_halt" and retired.operator_note == "Retire experiment"
+    with pytest.raises(ExecutionRejected, match="flat account in REVIEW"):
+        engine.approve_recovery("A", START + timedelta(seconds=2), reviewer="owner", reason="Reviewed", fx=FX)

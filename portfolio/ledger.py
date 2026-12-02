@@ -9,15 +9,17 @@ from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, time, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from pathlib import Path
 from threading import RLock
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .performance import PerformanceDay, PerformancePoint, day_bounds, market_day
 from .types import (
     ACTIVE_STATUSES,
     ONE,
+    QUANTITY_STEP,
     STARTING_CAPITAL_CNY,
     TERMINAL_STATUSES,
     ZERO,
@@ -47,7 +49,7 @@ _DERIVATIVES = frozenset(
     }
 )
 _SPLIT_EXEMPT = _DERIVATIVES - {"synthetic_forward"}
-_SCHEMA_VERSION = 5
+_SCHEMA_VERSION = 7
 _SCHEMA = """
 CREATE TABLE accounts (
     account_id TEXT PRIMARY KEY, kind TEXT NOT NULL, opened_at TEXT NOT NULL,
@@ -293,6 +295,33 @@ def _mark_row(data: str) -> NetWorth:
     return NetWorth(**values)
 
 
+def _split_lots(lots: list[Lot], symbol: str, ratio: Decimal, step: Decimal | None) -> tuple[list[Lot], Decimal, Decimal]:
+    adjusted = [replace(lot, quantity=lot.quantity * ratio, cost=lot.cost / ratio)
+                if lot.symbol == symbol and lot.instrument_type not in _SPLIT_EXEMPT else lot for lot in lots]
+    if step is None:
+        return adjusted, ZERO, ZERO
+    indexes = [index for index, lot in enumerate(adjusted)
+               if lot.symbol == symbol and lot.instrument_type not in _SPLIT_EXEMPT]
+    quantity = sum((adjusted[index].quantity for index in indexes), ZERO)
+    rounded = quantity.quantize(step, rounding=ROUND_DOWN)
+    closest = quantity.quantize(step)
+    if indexes and abs(quantity - closest) <= Decimal("1e-21"):
+        last = indexes[-1]
+        adjusted[last] = replace(adjusted[last], quantity=adjusted[last].quantity + (closest - quantity))
+        return [lot for lot in adjusted if lot.quantity], ZERO, ZERO
+    remainder = quantity - rounded
+    unallocated, basis = abs(remainder), ZERO
+    for index in reversed(indexes):
+        if not unallocated:
+            break
+        lot = adjusted[index]
+        remove = min(unallocated, abs(lot.quantity)) * _sign(lot.quantity)
+        adjusted[index] = replace(lot, quantity=lot.quantity - remove)
+        unallocated -= abs(remove)
+        basis += remove * lot.cost * lot.multiplier
+    return [lot for lot in adjusted if lot.quantity], remainder, basis
+
+
 def _trade(
     lots: list[Lot], order: Order, qty: Decimal, price: Decimal, at: datetime, fill_id: str
 ) -> tuple[list[Lot], Decimal, Decimal]:
@@ -405,6 +434,19 @@ class PortfolioLedger:
                 self._db.execute("ALTER TABLE fills ADD COLUMN received_at TEXT")
                 for row in self._db.execute("SELECT DISTINCT account_id FROM fills").fetchall():
                     self._replay_lots(row[0], correct_realized=True)
+            if version < 6:
+                self._db.execute(
+                    "CREATE TABLE IF NOT EXISTS performance_days ("
+                    "account_id TEXT NOT NULL REFERENCES accounts, day TEXT NOT NULL, data TEXT NOT NULL, "
+                    "PRIMARY KEY(account_id,day))"
+                )
+                self._rebuild_performance()
+            if version < 7:
+                self._db.execute(
+                    "CREATE TABLE IF NOT EXISTS risk_high_water (account_id TEXT PRIMARY KEY REFERENCES accounts, "
+                    "equity_cny TEXT NOT NULL, at TEXT NOT NULL)"
+                )
+            if version < _SCHEMA_VERSION:
                 self._db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
     def close(self) -> None:
@@ -502,7 +544,7 @@ class PortfolioLedger:
         for row in rows:
             result["cash_usd"] += Decimal(row["cash_delta_usd"])
             result["cash_cny"] += Decimal(row["cash_delta_cny"])
-            if row["category"] not in {"fill", "financing", "dividend", "charge", "currency_conversion"}:
+            if row["category"] not in {"fill", "financing", "dividend", "charge", "currency_conversion", "split_cash_in_lieu"}:
                 continue
             details = json.loads(row["details"])
             if row["category"] == "dividend":
@@ -705,13 +747,8 @@ class PortfolioLedger:
         for row in rows:
             details = json.loads(row["details"])
             if row["category"] == "split":
-                ratio = Decimal(details["ratio"])
-                lots = [
-                    replace(lot, quantity=lot.quantity * ratio, cost=lot.cost / ratio)
-                    if lot.symbol == row["symbol"] and lot.instrument_type not in _SPLIT_EXEMPT
-                    else lot
-                    for lot in lots
-                ]
+                step = Decimal(details["quantity_step"]) if "quantity_step" in details else None
+                lots, _, _ = _split_lots(lots, row["symbol"], Decimal(details["ratio"]), step)
             else:
                 order = self._order(details["order_id"])
                 lots, realized, closed_quantity = _trade(
@@ -813,7 +850,13 @@ class PortfolioLedger:
         price = max(order.price_hint, order.limit_price or ZERO, order.stop_price or ZERO)
         return opened * price * order.multiplier / order.leverage
 
-    def reserve_order(self, request: OrderRequest, *, prices: Mapping[str, Decimal] | None = None) -> Order:
+    def reserve_order(
+        self,
+        request: OrderRequest,
+        *,
+        prices: Mapping[str, Decimal] | None = None,
+        reservation_per_unit: Decimal | None = None,
+    ) -> Order:
         request = _request(request)
         encoded = _json(asdict(request))
         with self._write():
@@ -840,6 +883,9 @@ class PortfolioLedger:
             ):
                 raise PortfolioError("Instrument multiplier and kind must match existing activity")
             reserved = self._remaining_reserve(request, request.quantity, lots)
+            if reserved and reservation_per_unit is not None:
+                minimum = _nonnegative(reservation_per_unit, "reservation per unit")
+                reserved = max(reserved, minimum * abs(request.quantity))
             known = {**self._known_prices(request.account_id, request.submitted_at), **_prices(prices)}
             known.setdefault(request.symbol, request.price_hint)
             equity_value, gross, _, _, _ = _market_values(lots, known)
@@ -887,6 +933,7 @@ class PortfolioLedger:
         allow_over_margin: bool = False,
         allow_late: bool = False,
         received_at: datetime | None = None,
+        execution_witness: dict | None = None,
     ) -> Fill:
         qty = _decimal(qty, "fill quantity")
         price = _positive(price, "fill price")
@@ -961,6 +1008,8 @@ class PortfolioLedger:
                 if status in ACTIVE_STATUSES
                 else ZERO
             )
+            if reserved and order.reserved_usd and order.remaining:
+                reserved = max(reserved, order.reserved_usd * abs(rest / order.remaining))
             free = Decimal(account["cash_usd"]) + cash_delta + equity_value
             required = gross / order.leverage + reserved + self._reserved(account_id, order_id)
             if not allow_over_margin and gross > previous_gross and free < required:
@@ -1017,6 +1066,7 @@ class PortfolioLedger:
                     "received_at": observed,
                     "commissions_usd": commission,
                     "slippage_usd": slippage,
+                    **({"execution_witness": execution_witness} if execution_witness is not None else {}),
                 },
             )
             if retrospective:
@@ -1218,6 +1268,7 @@ class PortfolioLedger:
         source_url: str | None = None,
         fx_source: str | None = None,
         fx_observed_at: datetime | None = None,
+        buying_power_usd: Decimal | None = None,
     ) -> NetWorth:
         at = _time(at)
         rate = _positive(fx_cny_per_usd, "USD/CNY mark")
@@ -1291,17 +1342,20 @@ class PortfolioLedger:
                 margin_used_usd=margin_used,
                 maintenance_required_usd=maintenance_required,
                 margin_excess_usd=equity_usd - maintenance_required,
-                buying_power_usd=max(ZERO, (equity_usd - margin_used - reserved) / initial),
+                buying_power_usd=(max(ZERO, (equity_usd - margin_used - reserved) / initial)
+                                  if buying_power_usd is None else _nonnegative(buying_power_usd, "buying power")),
                 high_water_equity_cny=high_water,
                 drawdown=(high_water - equity_cny) / high_water,
                 missing_symbols=tuple(sorted({lot.symbol for lot in lots if lot.symbol not in supplied})),
                 **balance,
             )
+            mark_data = asdict(mark)
             self._db.execute(
                 "INSERT INTO marks VALUES (?,?,?,?,?) ON CONFLICT(account_id,mark_id) "
                 "DO UPDATE SET at=excluded.at,data=excluded.data,prices=excluded.prices",
-                (account_id, mark_id, _stamp(at), _json(asdict(mark)), _json(price_map)),
+                (account_id, mark_id, _stamp(at), _json(mark_data), _json(price_map)),
             )
+            self._update_performance(account_id, at, PerformancePoint.from_mark(mark_data), previous)
             return mark
 
     def latest_mark(self, account_id: str, *, as_of: datetime | None = None) -> NetWorth | None:
@@ -1310,15 +1364,118 @@ class PortfolioLedger:
             row = self._mark_price_row(account_id, as_of or datetime.max.replace(tzinfo=UTC))
             return _mark_row(row["data"]) if row else None
 
-    def net_worth_history(self, account_id: str, *, limit: int | None = None) -> list[NetWorth]:
+    def net_worth_history(
+        self, account_id: str, *, limit: int | None = None, start: datetime | None = None, end: datetime | None = None,
+    ) -> list[NetWorth]:
         with self._lock:
             self._account_row(account_id)
-            sql = "SELECT data,at,rowid FROM marks WHERE account_id=? ORDER BY at DESC,rowid DESC"
+            sql = "SELECT data,at,rowid FROM marks WHERE account_id=?"
             params: list[Any] = [account_id]
+            if start is not None:
+                sql += " AND at>=?"
+                params.append(_stamp(start))
+            if end is not None:
+                sql += " AND at<=?"
+                params.append(_stamp(end))
+            sql += " ORDER BY at DESC,rowid DESC"
             if limit is not None:
                 sql += " LIMIT ?"
                 params.append(max(0, limit))
             return [_mark_row(row["data"]) for row in reversed(list(self._db.execute(sql, params)))]
+
+    def _store_performance_day(self, account_id: str, summary: PerformanceDay) -> None:
+        self._db.execute(
+            "INSERT INTO performance_days VALUES (?,?,?) ON CONFLICT(account_id,day) "
+            "DO UPDATE SET data=excluded.data",
+            (account_id, summary.day.isoformat(), _json(asdict(summary))),
+        )
+
+    def _rebuild_performance(self, account_id: str | None = None, day: date | None = None) -> None:
+        params: list = []
+        conditions = []
+        if account_id is not None:
+            conditions.append("account_id=?")
+            params.append(account_id)
+        if day is not None:
+            start, end = day_bounds(day)
+            conditions.extend(("at>=?", "at<?"))
+            params.extend((_stamp(start), _stamp(end)))
+        archive_where = " WHERE " + " AND ".join(conditions) if conditions else ""
+        if day is not None:
+            self._db.execute(
+                "DELETE FROM performance_days WHERE account_id=? AND day=?",
+                (account_id, day.isoformat()),
+            )
+        elif account_id is not None:
+            self._db.execute("DELETE FROM performance_days WHERE account_id=?", (account_id,))
+        else:
+            self._db.execute("DELETE FROM performance_days")
+        cursor = self._db.execute(
+            "SELECT account_id,data FROM marks" + archive_where + " ORDER BY account_id,at,rowid",
+            params,
+        )
+        prior_account = None
+        aggregate = None
+        for stored in cursor:
+            point = PerformancePoint.from_mark(json.loads(stored["data"]))
+            if point is None:
+                continue
+            owner = stored["account_id"]
+            if aggregate is not None and owner == prior_account and market_day(point.at) == aggregate.day:
+                aggregate.append(point)
+                continue
+            if aggregate is not None:
+                self._store_performance_day(prior_account, aggregate)
+            prior_account, aggregate = owner, PerformanceDay.from_point(point)
+        if aggregate is not None:
+            self._store_performance_day(prior_account, aggregate)
+
+    def _update_performance(
+        self,
+        account_id: str,
+        at: datetime,
+        point: PerformancePoint | None,
+        previous: sqlite3.Row | None,
+    ) -> None:
+        day = market_day(at)
+        if previous is not None:
+            old_day = market_day(_time(previous["at"]))
+            self._rebuild_performance(account_id, old_day)
+            if day != old_day:
+                self._rebuild_performance(account_id, day)
+            return
+        if point is None:
+            return
+        row = self._db.execute(
+            "SELECT data FROM performance_days WHERE account_id=? AND day=?",
+            (account_id, day.isoformat()),
+        ).fetchone()
+        if row is None:
+            self._store_performance_day(account_id, PerformanceDay.from_point(point))
+            return
+        aggregate = PerformanceDay.from_row(json.loads(row["data"]))
+        if at < aggregate.last.at:
+            self._rebuild_performance(account_id, day)
+            return
+        aggregate.append(point)
+        self._store_performance_day(account_id, aggregate)
+
+    def rebuild_performance(self, account_id: str) -> None:
+        with self._write():
+            self._account_row(account_id)
+            self._rebuild_performance(account_id)
+
+    def performance_days(self, account_id: str) -> list[PerformanceDay]:
+        """Read the full-history derived aggregates without loading the minute marks."""
+        with self._lock:
+            self._account_row(account_id)
+            return [
+                PerformanceDay.from_row(json.loads(row["data"]))
+                for row in self._db.execute(
+                    "SELECT data FROM performance_days WHERE account_id=? ORDER BY day",
+                    (account_id,),
+                )
+            ]
 
     def convert_currency(
         self,
@@ -1454,6 +1611,69 @@ class PortfolioLedger:
                 return False
             self._journal(account_id, key, at, "risk_event", details={"reason": reason, **details})
             return True
+
+    def observe_risk_equity(self, account_id: str, equity: Decimal | None, baseline: Decimal, at: datetime) -> Decimal:
+        """Track peaks seen by execution even when a minute already has a chart mark."""
+        stamp = _stamp(at)
+        with self._lock:
+            row = self._db.execute(
+                "SELECT equity_cny,at FROM risk_high_water WHERE account_id=?", (account_id,),
+            ).fetchone()
+            if row is not None and row["at"] > stamp:
+                return baseline
+            high = max(baseline, Decimal(row["equity_cny"]) if row else baseline)
+            if equity is None or equity <= high:
+                return high
+            with self._write():
+                self._db.execute(
+                    "INSERT INTO risk_high_water VALUES (?,?,?) ON CONFLICT(account_id) "
+                    "DO UPDATE SET equity_cny=excluded.equity_cny,at=excluded.at",
+                    (account_id, _number(equity), stamp),
+                )
+            return equity
+
+    def risk_state(self, account_id: str):
+        from portfolio.risk_state import RiskState
+
+        entries = self.journal(account_id, category="risk_state", limit=1)
+        if not entries:
+            return RiskState()
+        data = entries[-1].details
+        anchor = data.get("recovery_equity_cny")
+        return RiskState(
+            data["state"],
+            data["reason"],
+            entries[-1].at,
+            Decimal(anchor) if anchor is not None else None,
+            data.get("reviewer"),
+            data.get("operator_note"),
+        )
+
+    def transition_risk(self, account_id: str, expected, next_state, at: datetime) -> None:
+        at = _time(at)
+        with self._write():
+            if self.risk_state(account_id) != expected:
+                raise PortfolioError("Account risk state changed since review")
+            if expected.since and at < expected.since:
+                raise PortfolioError("Risk transition precedes its previous state")
+            previous_count = self._db.execute(
+                "SELECT COUNT(*) FROM journal WHERE account_id=? AND category='risk_state'",
+                (account_id,),
+            ).fetchone()[0]
+            self._journal(
+                account_id,
+                f"risk-state:{previous_count + 1}",
+                at,
+                "risk_state",
+                details={
+                    "previous": expected.state,
+                    "state": next_state.state,
+                    "reason": next_state.reason,
+                    "recovery_equity_cny": next_state.recovery_equity_cny,
+                    "reviewer": next_state.reviewer,
+                    "operator_note": next_state.operator_note,
+                },
+            )
 
     def trail_watermark(self, account_id: str, lot_id: str, ratio: Decimal, *, long: bool) -> Decimal:
         ratio = _positive(ratio, "trailing mark ratio")
@@ -1677,6 +1897,11 @@ class PortfolioLedger:
         symbol: str,
         ratio: Decimal,
         at: datetime,
+        *,
+        cash_in_lieu_price: Decimal | None = None,
+        cash_paid_at: datetime | None = None,
+        whole_shares_only: bool = False,
+        observed_at: datetime | None = None,
     ) -> bool:
         symbol, at = _symbol(symbol), _time(at)
         ratio = _positive(ratio, "split ratio")
@@ -1684,26 +1909,72 @@ class PortfolioLedger:
             account = self._account_row(account_id)
             if at < _time(account["opened_at"]):
                 raise PortfolioError("Split precedes account opening")
-            if self._entry(account_id, f"split:{action_id}") is not None:
+            original = self._entry(account_id, f"split:{action_id}")
+            if original is not None:
+                if original["symbol"] != symbol:
+                    raise PortfolioError("Split ID is already attached to another symbol")
+                details = json.loads(original["details"])
+                if observed_at is not None and "quantity_step" not in details:
+                    correction_id = f"split-precision:{action_id}"
+                    correction = self._entry(account_id, correction_id)
+                    if correction is None:
+                        self._repair_legacy_split(account_id, action_id, symbol, at, observed_at, whole_shares_only)
+                        correction = self._entry(account_id, correction_id)
+                    if correction is not None:
+                        details = json.loads(correction["details"])
+                if cash_in_lieu_price is not None:
+                    self._settle_split(account_id, action_id, symbol, details, cash_in_lieu_price, cash_paid_at or at, at)
                 return False
             retrospective = self._later_economic_event(account_id, at, symbol)
             for order in self.orders(account_id, ACTIVE_STATUSES):
                 if order.symbol == symbol and order.submitted_at <= at and not order.broker_order_id:
                     self._finish(order, at, "Corporate action changed the order's share terms", "canceled")
-            self._journal(
-                account_id, f"split:{action_id}", at, "split", symbol=symbol, details={"ratio": ratio}
-            )
+            eligible = self._lots_at(account_id, at) if retrospective else self._lots(account_id, symbol)
+            step = ONE if whole_shares_only else QUANTITY_STEP
+            adjusted, remainder, basis = _split_lots(eligible, symbol, ratio, step)
+            details = {"ratio": ratio, "quantity_step": step, "unsettled_quantity": remainder,
+                       "unsettled_basis_usd": basis}
+            self._journal(account_id, f"split:{action_id}", at, "split", symbol=symbol, details=details)
             if retrospective:
                 adjusted = self._replay_lots(account_id, symbol=symbol, correct_realized=True)
-            else:
-                adjusted = [
-                    replace(lot, quantity=lot.quantity * ratio, cost=lot.cost / ratio)
-                    if lot.instrument_type not in _SPLIT_EXEMPT
-                    else lot
-                    for lot in self._lots(account_id, symbol)
-                ]
             self._store_lots(account_id, symbol, adjusted)
+            if cash_in_lieu_price is not None:
+                self._settle_split(account_id, action_id, symbol, details, cash_in_lieu_price, cash_paid_at or at, at)
             return True
+
+    def _repair_legacy_split(self, account_id, action_id, symbol, effective_at, observed_at, whole_shares_only) -> None:
+        observed_at = _time(observed_at)
+        if observed_at < effective_at or self._later_economic_event(account_id, observed_at, symbol):
+            raise PortfolioError("Invalid observation time for split precision repair")
+        newer = self._db.execute(
+            "SELECT 1 FROM journal WHERE account_id=? AND symbol=? AND category='split' AND at>? LIMIT 1",
+            (account_id, symbol, _stamp(effective_at)),
+        ).fetchone()
+        if newer or any(order.symbol == symbol for order in self.orders(account_id, ACTIVE_STATUSES)):
+            return
+        step = ONE if whole_shares_only else QUANTITY_STEP
+        lots = self._lots(account_id, symbol)
+        trimmed, remainder, basis = _split_lots(lots, symbol, ONE, step)
+        if not remainder and trimmed == lots:
+            return
+        self._journal(account_id, f"split-precision:{action_id}", observed_at, "split", symbol=symbol,
+                      details={"ratio": ONE, "quantity_step": step, "unsettled_quantity": remainder,
+                               "unsettled_basis_usd": basis, "repaired_split_id": action_id})
+        self._store_lots(account_id, symbol, trimmed)
+
+    def _settle_split(self, account_id, action_id, symbol, details, price, paid_at, effective_at) -> None:
+        quantity = Decimal(details.get("unsettled_quantity", "0"))
+        entry = f"split-cash:{action_id}"
+        if not quantity or self._entry(account_id, entry) is not None:
+            return
+        paid_at = _time(paid_at)
+        if paid_at < effective_at:
+            raise PortfolioError("Cash in lieu precedes the split")
+        price = _positive(price, "cash in lieu price")
+        proceeds = quantity * price
+        self._journal(account_id, entry, paid_at, "split_cash_in_lieu", proceeds, symbol,
+                      {"split_id": action_id, "quantity": quantity, "price": price,
+                       "realized_pnl_usd": proceeds - Decimal(details["unsettled_basis_usd"])})
 
     def apply_dividend(
         self,
@@ -1747,7 +2018,9 @@ class PortfolioLedger:
             )
             return delta
 
-    def journal(self, account_id: str, *, limit: int | None = None, category: str | None = None) -> list[JournalEntry]:
+    def journal(
+        self, account_id: str, *, limit: int | None = None, category: str | None = None
+    ) -> list[JournalEntry]:
         with self._lock:
             self._account_row(account_id)
             sql = "SELECT * FROM journal WHERE account_id=?"

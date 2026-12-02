@@ -60,7 +60,8 @@ async def run_experiment(spec: Experiment, source: Path, *, timeout_seconds: int
             } for row in result["report"]["accounts"]]
             results.append({"slippage_bps": cost, "latency_ms": latency, "accounts": comparison})
     return {
-        "research_only": True, "mode": payload["mode"], "data_version": payload["data_version"],
+        "research_only": True, "promotion_evidence": False,
+        "mode": payload["mode"], "data_version": payload["data_version"],
         "as_of": result["as_of"], "input_sha256": hashlib.sha256(raw).hexdigest(),
         "specification": spec.model_dump(mode="json"), "comparisons": results,
     }

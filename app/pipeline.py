@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import re
+from collections.abc import Callable
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
@@ -16,6 +17,7 @@ from pydantic import ValidationError
 from app.evidence import find_evidence
 from app.state import State
 from common.models import RawEvent, Review, Strategy, Verification
+from funnel.tariffs import rule_exposures
 from llm_router.context import (
     OFFICIAL_HOSTS,
     clean_text,
@@ -56,10 +58,9 @@ def terms_vector(text: str) -> list[float]:
 
 
 def public_history(hit: dict, approved_hosts: set[str]) -> bool:
-    from llm_router.context import OFFICIAL_HOSTS
-
-    return (hit.get("public_verified") is True
-            and urlsplit(str(hit.get("url", ""))).hostname in OFFICIAL_HOSTS | approved_hosts)
+    url = urlsplit(str(hit.get("url", "")))
+    return (hit.get("collector_verified") is True and hit.get("public_verified") is True
+            and url.scheme == "https" and url.hostname in OFFICIAL_HOSTS | approved_hosts)
 
 
 class Pipeline:
@@ -67,6 +68,7 @@ class Pipeline:
         self, *, state: State, parser, funnel, graph, vector, quant, router: Router,
         client: httpx.AsyncClient, batch_seconds: int, cloud_fraction: int, trusted_hosts: set[str],
         use_bge: bool, use_network: bool = True, replay: bool = False, pit=None,
+        collector_origin: Callable[[RawEvent], bool] | None = None,
     ) -> None:
         self.state = state
         self.parser = parser
@@ -82,6 +84,7 @@ class Pipeline:
         self.use_bge = use_bge
         self.use_network = use_network
         self.replay = replay
+        self.collector_origin = collector_origin
         self.pit = pit
         self.exposure_research = ExposureResearch(pit) if pit is not None else None
         if self.exposure_research is not None and not replay:
@@ -111,12 +114,15 @@ class Pipeline:
                 self.state.failure(row, type(exc).__name__, now)
 
     async def stage(self, event: RawEvent, now: datetime) -> None:
+        originated = await self.has_collector_origin(event)
+        if not originated:
+            event = event.model_copy(update={"metadata": {"local_only": True}, "priority": None})
         event = await self.parser.parse(event)
         if not self.replay:
             now = datetime.now(UTC)
         parsed_at = now
         meta = event.metadata
-        if self.pit is not None and event.published_at <= parsed_at and event.received_at <= parsed_at:
+        if originated and self.pit is not None and event.published_at <= parsed_at and event.received_at <= parsed_at:
             availability = Availability(
                 published_at=event.published_at, received_at=event.received_at, available_at=parsed_at,
                 data_source=event.source, data_version="parsed-policy-v1", source_url=public_url(event.url),
@@ -144,17 +150,19 @@ class Pipeline:
             self.state.finish(event.id, now, {"kind": disposition.reason, "title": event.title}, countable=fresh and not disposition.duplicate)
             return
         data = screened.model_dump(mode="json")
-        if meta.get("confirmation_required"):
+        preliminary = meta.get("document_stage") == "public_inspection"
+        if meta.get("confirmation_required") or preliminary:
             data["priority"] = "P1"
         themes = self.graph.themes_for(event.title + "\n" + event.text)
         data["themes"] = sorted(set(data["themes"]) | set(themes))
         dense = await self.dense(event.title + "\n" + event.text[:9000])
-        public = cloud_public(event, self.trusted_hosts)
+        public = originated and cloud_public(event, self.trusted_hosts)
         if public:
             await asyncio.to_thread(
                 self.vector.upsert, event.id, event.title + "\n" + event.text[:9000], dense,
                 {"title": event.title, "url": event.url, "occurred_at": event.published_at,
-                 "public_verified": True, "document_stage": meta.get("document_stage"), "available_at": parsed_at},
+                 "public_verified": True, "collector_verified": True, "document_stage": meta.get("document_stage"),
+                 "available_at": parsed_at},
             )
         else:
             # Private and unsupported records stay in the local workflow and never join cloud-retrieved history.
@@ -164,7 +172,7 @@ class Pipeline:
             )
         rows = await asyncio.to_thread(self.graph.two_hop, data["themes"])
         exact_policy_event = (
-            event.topic == "raw.policy" and data["substantive_policy"] and public
+            event.topic == "raw.policy" and data["substantive_policy"] and public and not preliminary
             and meta.get("timestamp_precision") == "timestamp"
         )
         regime = "unclassified"
@@ -183,12 +191,20 @@ class Pipeline:
             return
         data["public_evidence"] = public
         data["execution_parsed_at"] = parsed_at.isoformat()
+        rules, tariff_movement = rule_exposures(event, rows)
+        if tariff_movement is not None:
+            data["tariff_rule_movement"] = tariff_movement
         data["execution_exposures"] = [
             {name: row.get(name) for name in ("ticker", "sector", "direction", "weight")}
-            for row in rows[:30]
+            for row in rules[:30]
         ]
         data["inference_value"] = inference_value(data, rows, public=public).record()
         self.state.screen(event, data, now, self.batch_seconds, public)
+
+    async def has_collector_origin(self, event: RawEvent) -> bool:
+        if self.collector_origin is not None:
+            return await asyncio.to_thread(self.collector_origin, event)
+        return self.replay and not self.use_network
 
     def archive_document(self, event: RawEvent, availability: Availability) -> None:
         previous = self.pit.as_of("policy.documents", event.id, availability.available_at)
@@ -198,8 +214,11 @@ class Pipeline:
         if isinstance(lineage, str) and lineage and event.topic == "raw.policy":
             payload = {"event_id": event.id, "title": event.title, "stage": event.metadata.get("document_stage"),
                        "correction_of": event.metadata.get("correction_of"),
+                       "document_prior_id": event.metadata.get("document_prior_id"),
                        "sha256": hashlib.sha256(event.text.encode()).hexdigest()}
             prior = self.pit.as_of("policy.document_lineage", lineage, availability.available_at)
+            if prior and prior.payload.get("stage") == "published" and payload["stage"] == "public_inspection":
+                return
             if prior is None or (prior.payload != payload and prior.available_at < availability.available_at):
                 self.pit.put_version(
                     "policy.document_lineage", lineage, payload, availability,
@@ -260,8 +279,21 @@ class Pipeline:
 
     async def analyze(self, row, now: datetime) -> None:
         event = RawEvent.model_validate_json(row["parsed"])
+        original = RawEvent.model_validate_json(row["raw"])
         screen = json.loads(row["screen"])
+        public = (screen.get("public_evidence") is True
+                  and cloud_public(event, self.trusted_hosts)
+                  and cloud_public(original, self.trusted_hosts)
+                  and (event.id, event.topic, event.source, event.url) == (original.id, original.topic, original.source, original.url)
+                  and await self.has_collector_origin(original))
+        if screen.get("public_evidence") is True and not public:
+            self.state.finish(event.id, now, {"kind": "source_verification_unavailable", "title": event.title})
+            return
+        admitted = bool(row["admitted"]) and public and self.use_network and not self.replay
         priority = screen["priority"]
+        preliminary = event.metadata.get("document_stage") == "public_inspection"
+        if preliminary:
+            priority = "P1"
 
         async def recall() -> list[dict]:
             text = event.title + "\n" + event.text[:9000]
@@ -274,11 +306,14 @@ class Pipeline:
             graph = await asyncio.to_thread(self.graph.two_hop, screen["themes"])
             symbols = instruments(graph)
             quote = await self.quant.market_context(
-                list(dict.fromkeys([*symbols, self.quant.benchmark])), as_of=now,
+                list(dict.fromkeys([*symbols, self.quant.benchmark])), as_of=now if self.replay else None,
             ) if symbols else {}
             return graph, symbols, quote
 
         draft = self.state.analysis(event.id)
+        if preliminary and draft is not None and "strategy" in draft:
+            self.state.finish(event.id, now, {"kind": "public_inspection", "title": event.title})
+            return
         verification = None
         if draft is None and priority == "P1":
             hits = await recall()
@@ -289,7 +324,7 @@ class Pipeline:
             fallback = Verification(summary="Available official evidence did not establish this claim.",
                                     status="unverified", citations=[])
             route = await self.router.run(event.id, prompt, local_prompt, fallback, level="low",
-                                          admitted=bool(row["admitted"]))
+                                          admitted=admitted)
             citations = {source["url"] for source in evidence}
             verified = route.output
             if verified.status != "unverified" and not verified.citations or any(url not in citations for url in verified.citations):
@@ -298,7 +333,7 @@ class Pipeline:
                             "inference": route.metadata()}
             opportunity = screen.get("inference_value", {}).get("trading_opportunity", 0)
             novelty = screen.get("inference_value", {}).get("information_novelty", 0)
-            if verified.status != "confirmed" or opportunity < .35 or novelty < .35:
+            if preliminary or verified.status != "confirmed" or opportunity < .35 or novelty < .35:
                 draft = verification
         if draft is None:
             hits, (graph, symbols, quote) = await asyncio.gather(recall(), graph_and_snapshot())
@@ -315,7 +350,7 @@ class Pipeline:
                 falsifiers=["Official rescission, court stay, delayed effective date, or explicit exemption."], trades=[],
             )
             route = await self.router.run(event.id, prompt, local_prompt, fallback, level="extra_high",
-                                          admitted=bool(row["admitted"]) and priority == "P0")
+                                          admitted=admitted and priority == "P0")
             strategy = route.output.model_copy(update={
                 "trades": [trade for trade in route.output.trades if trade.ticker in symbols],
             })
@@ -344,15 +379,28 @@ class Pipeline:
             self.state.save_analysis(event.id, draft)
 
         result = {"title": event.title, "url": event.url, "source": event.source,
-                  "priority": priority, "public_evidence": screen["public_evidence"],
+                  "priority": priority, "public_evidence": public, "collector_verified": public,
                   "published_at": event.published_at.isoformat(),
                   "inference_value": screen.get("inference_value"),
                   "exposure_research": screen.get("exposure_research", []), **draft}
-        if screen["public_evidence"] and (not self.replay or screen.get("execution_parsed_at")):
+        if public and not preliminary and (not self.replay or screen.get("execution_parsed_at")):
             parsed = datetime.fromisoformat(screen.get("execution_parsed_at") or event.received_at.isoformat())
             result["execution_event"] = event_execution(
                 event, parsed, datetime.fromisoformat(inferred_at), screen, screen.get("execution_exposures", []),
             )
+        if self.pit is not None and screen["public_evidence"]:
+            cutoff = event.published_at - timedelta(microseconds=1)
+            observed = await asyncio.to_thread(
+                self.pit.scan_as_of, "research.policy_risk", cutoff, keys=screen.get("themes", []),
+            )
+            qualified = [item for item in observed if item.payload.get("kind") == "measured_matched_outcomes"
+                         and isinstance(item.payload.get("independent_clusters"), int)]
+            if qualified:
+                estimate = max(qualified, key=lambda item: (item.payload["independent_clusters"], item.available_at))
+                result["policy_risk"] = estimate.payload | {
+                    "available_at": estimate.available_at.isoformat(),
+                    "source": estimate.availability.data_source, "version_id": estimate.version_id,
+                }
         if "strategy" in draft:
             result["quant"] = await self.quant.record(
                 event.id, Strategy.model_validate(draft["strategy"]),
@@ -411,7 +459,8 @@ class Pipeline:
         if self.state.review_exists(key):
             return
         rows = [row for row in self.state.recent(100, since=start)
-                if row.get("public_evidence") and ("strategy" in row or "verification" in row)]
+                if row.get("collector_verified") is True and row.get("public_evidence") is True
+                and ("strategy" in row or "verification" in row)]
         if not rows:
             return
         abstracts = [
@@ -425,7 +474,7 @@ class Pipeline:
         route = await self.router.run(
             key, prefix + compact(abstracts), prefix + compact(abstracts[:8]), fallback,
             level="high" if sum(row["priority"] == "P0" for row in rows) >= 3 else "medium",
-            admitted=True, review=True,
+            admitted=self.use_network and not self.replay, review=True,
         )
         self.state.save_review(key, {"review": route.output.model_dump(), "backend": route.backend,
                                      "reason": route.reason, "inference": route.metadata(),
@@ -491,6 +540,7 @@ def event_execution(event: RawEvent, parsed_at: datetime, inferred_at: datetime,
     return {
         "source_urls": [public_url(event.url)],
         "event_id": event.id,
+        "policy_cluster_id": str(meta.get("policy_cluster_id") or meta.get("document_key") or event.id),
         "published_at": event.published_at.isoformat(),
         "first_seen_at": event.received_at.isoformat(),
         "parsed_at": parsed_at.isoformat(),
@@ -500,6 +550,7 @@ def event_execution(event: RawEvent, parsed_at: datetime, inferred_at: datetime,
         "document_stage": meta.get("document_stage"),
         "graph_only": bool(meta.get("graph_only")),
         "confirmation_required": bool(meta.get("confirmation_required")),
+        "tariff_rule_movement": screen.get("tariff_rule_movement"),
         "topic": event.topic,
         "novelty": screen.get("novelty", 0),
         "relevance": screen.get("relevance", 0),
@@ -530,13 +581,24 @@ def instruments(rows: list[dict], maximum: int = 10) -> list[str]:
     return list(dict.fromkeys(str(row["ticker"]) for row in rows if row.get("ticker")))[:maximum]
 
 
-async def accept_message(bus, state: State, message, now: datetime) -> None:
+async def accept_message(
+    bus, state: State, message, now: datetime, *, collector_origin: Callable[[RawEvent], bool] | None = None,
+) -> None:
     try:
         event = RawEvent.model_validate_json(message.payload)
-        if event.topic != message.topic:
-            raise ValueError("Topic and payload mismatch")
+        if event.topic != message.topic or (message.key is not None and message.key != event.id):
+            raise ValueError("Broker envelope mismatch")
     except (ValidationError, ValueError):
         state.dead_letter(message.identity, "invalid_raw_event", now)
     else:
-        state.accept(event, now)
+        try:
+            authorized = collector_origin is None or (
+                message.key is not None and await asyncio.to_thread(collector_origin, event)
+            )
+        except ValueError:
+            authorized = False
+        if not authorized:
+            state.dead_letter(message.identity, "collector_origin_unverified", now)
+        else:
+            state.accept(event, now)
     await bus.acknowledge(message)

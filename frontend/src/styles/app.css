@@ -471,6 +471,16 @@ button:disabled { opacity: 0.55; cursor: default; }
 .setting-risk { position: relative; }
 .settings-heading { margin-bottom: 14px; }
 .status-feedback { color: var(--mute); font-size: 12.5px; margin: 0 0 12px; }
+.portfolio-account-select {
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 1px solid var(--hair);
+  background: var(--bg);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12.5px;
+}
 .empty-copy { color: var(--mute); font-size: 14px; margin: 0; }
 .review-copy { margin: 0 0 14px; font-size: 14.5px; line-height: 1.68; }
 .review-note { margin: 0 0 8px; font-size: 13.5px; color: var(--mute); line-height: 1.62; }

@@ -1,6 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 
+import duckdb
+
 from storage.graph import PolicyGraph
 from storage.market import MarketStore
 from storage.vector import VectorHistory
@@ -96,23 +98,38 @@ def test_market_uses_quote_availability_and_each_car_horizon_after_reopen(tmp_pa
             {"symbol": "NUE", "timestamp": EVENT_AT, "close": 105, "available_at": hour_later},
         ]
     )
+    legacy_at = EVENT_AT + timedelta(minutes=30)
+    store.write_event_study(
+        "event-1", "NUE", car_1h=0.9, benchmark="SPY", methodology="unverified historical result",
+        tags=["tariffs"], occurred_at=EVENT_AT, available_1h=legacy_at,
+    )
+    assert store.event_studies(["event-1"], as_of=legacy_at) == []
+
+    def proof(end, count):
+        return {"expected_bars": count, "missing_paired_bars": 0,
+                "baseline_at": EVENT_AT - timedelta(minutes=5), "exit_at": end,
+                "received_at": end, "source": "recorded fixture"}
+
     store.write_event_study(
         "event-1",
         "NUE",
         car_1h=0.025,
         benchmark="SPY",
+        methodology="complete expected window",
         tags=["tariffs"],
         occurred_at=EVENT_AT,
         available_1h=hour_later,
+        coverage={"1h": proof(hour_later, 14)},
     )
     store.write_event_study(
         "event-1",
         "NUE",
-        car_1h=0.9,
         car_1d=-0.03,
+        benchmark="SPY",
+        methodology="complete expected window",
         occurred_at=EVENT_AT,
-        available_1h=LATER,
         available_1d=LATER,
+        coverage={"1d": proof(LATER, 80)},
     )
     store.write_iv("NUE", EVENT_AT, "2025-04-17", 0.42, "fixture")
     store.close()
@@ -124,12 +141,39 @@ def test_market_uses_quote_availability_and_each_car_horizon_after_reopen(tmp_pa
         assert reopened.event_studies(["event-1"], as_of=EVENT_AT) == []
         row = reopened.historical_car("NUE", ["tariffs"], as_of=hour_later)[0]
         assert row["car_1h"] == 0.025
+        assert row["methodology"] == "complete expected window"
         assert row["available_1h"] == hour_later
         assert row["car_1d"] is None
         assert row["available_1d"] is None
         assert row["car_5d"] is None
         assert reopened.event_studies(["event-1"], as_of=LATER)[0]["car_1d"] == -0.03
+        raw = reopened._rows("SELECT car_1h FROM event_studies WHERE event_id='event-1'")
+        assert raw == [{"car_1h": 0.9}]
         assert reopened.latest_iv("NUE", as_of=LATER)[0]["expiry"] == date(2025, 4, 17)
         assert reopened.latest_iv("NUE", as_of=datetime(2025, 4, 18, tzinfo=UTC)) == []
+    finally:
+        reopened.close()
+
+
+def test_market_migration_preserves_legacy_values_without_backdating_availability(tmp_path):
+    path = tmp_path / "legacy-market.duckdb"
+    MarketStore(path).close()
+    with duckdb.connect(str(path)) as db:
+        db.execute("ALTER TABLE market_snapshots DROP COLUMN received_at")
+        for horizon in ("1h", "1d", "5d"):
+            db.execute(f"ALTER TABLE event_studies DROP COLUMN verified_{horizon}")
+        old = EVENT_AT.replace(tzinfo=None)
+        db.execute("INSERT INTO market_snapshots VALUES ('NUE', ?, ?, 100, 100, 100, 100, 1, 'legacy')", [old, old])
+        db.execute(
+            "INSERT INTO event_studies VALUES ('old', 'NUE', ?, 0.1, NULL, NULL, ?, NULL, NULL, 'SPY', 'legacy', NULL)",
+            [old, old],
+        )
+
+    reopened = MarketStore(path)
+    try:
+        assert reopened.latest_quotes(["NUE"], as_of=LATER) == []
+        assert reopened.event_studies(["old"], as_of=LATER) == []
+        assert reopened._rows("SELECT close FROM market_snapshots") == [{"close": 100}]
+        assert reopened._rows("SELECT car_1h FROM event_studies") == [{"car_1h": 0.1}]
     finally:
         reopened.close()

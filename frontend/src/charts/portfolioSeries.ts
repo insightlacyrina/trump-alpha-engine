@@ -8,15 +8,16 @@ interface PortfolioPoint {
 }
 
 export interface PortfolioChartSeries {
-  accounts: Partial<Record<ChartScheme, { points: readonly PortfolioPoint[] }>>;
+  accounts: Record<string, { points: readonly PortfolioPoint[]; name?: string } | undefined>;
   unit?: ChartUnit;
 }
 
 export const schemeKeys: ChartScheme[] = ['C', 'A', 'B', 'SPY'];
-export const schemeName = (key: ChartScheme) => key === 'SPY' ? 'SPY' : `方案 ${key}`;
+export const schemeName = (key: string) => key === 'SPY' ? 'SPY' : `方案 ${key}`;
 
 interface Truss {
-  key: ChartScheme;
+  key: string;
+  name?: string;
   start: number;
   end: number;
 }
@@ -114,34 +115,36 @@ const fmtCny = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'CN
 const fmtUsd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
 const fmtIndex = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1, minimumFractionDigits: 1 });
 
-function positionLabel(key: ChartScheme, unit: ChartUnit, point: Mark | null, value: number | null) {
+function positionLabel(name: string, unit: ChartUnit, point: Mark | null, value: number | null) {
   if (!point || value == null) return '';
   const last = unit === 'cny' ? fmtCny.format(point.cny) :
     unit === 'usd' && point.usd ? fmtUsd.format(point.usd) : fmtIndex.format((1 + value) * 100);
-  return `${schemeName(key)} ${last}`;
+  return `${name} ${last}`;
 }
 
-export function portfolioGeometry(scheme: ChartScheme, series?: PortfolioChartSeries | null, defaultUnit: ChartUnit = 'indexed'): PortfolioGeometry | null {
+export function portfolioGeometry(scheme: string, series?: PortfolioChartSeries | null, defaultUnit: ChartUnit = 'indexed'): PortfolioGeometry | null {
   const unit = series?.unit ?? defaultUnit;
   if (series === undefined) {
-    const reference = prototype[scheme];
+    const selected = schemeKeys.find(key => key === scheme) ?? 'A';
+    const reference = prototype[selected];
     const demoLabel = (key: ChartScheme) => unit === 'cny' ?
       `${schemeName(key)} ${prototype[key].cny}` :
       unit === 'usd' ? schemeName(key) : prototype[key].endLabel;
     return {
-      ...reference, endLabel: demoLabel(scheme), spyLabel: demoLabel('SPY'),
+      ...reference, endLabel: demoLabel(selected), spyLabel: demoLabel('SPY'),
       spy: prototype.SPY.alpha, trusses: prototypeTrusses, demo: true,
     };
   }
   if (!series) return null;
 
-  const histories = Object.fromEntries(schemeKeys.map(key => [key, marks(series.accounts[key]?.points ?? [])])) as Record<ChartScheme, Mark[]>;
+  const keys = [...new Set([...schemeKeys, scheme])];
+  const histories = Object.fromEntries(keys.map(key => [key, marks(series.accounts[key]?.points ?? [])]));
   if (histories[scheme].length < 2) return null;
-  const anchor = Math.max(...schemeKeys.map(key => histories[key].at(-1)?.at ?? 0));
+  const anchor = Math.max(...keys.map(key => histories[key].at(-1)?.at ?? 0));
   const field = unit === 'usd' ? 'usd' : 'cny';
-  const sampled = Object.fromEntries(schemeKeys.map(key => [key, sample(histories[key], anchor)])) as Record<ChartScheme, Array<Mark | null>>;
-  const returns = Object.fromEntries(schemeKeys.map(key => [key, samplesToReturns(sampled[key], field)])) as Record<ChartScheme, Array<number | null>>;
-  const values = schemeKeys.flatMap(key => returns[key]).filter((value): value is number => value != null);
+  const sampled = Object.fromEntries(keys.map(key => [key, sample(histories[key], anchor)]));
+  const returns = Object.fromEntries(keys.map(key => [key, samplesToReturns(sampled[key], field)]));
+  const values = keys.flatMap(key => returns[key]).filter((value): value is number => value != null);
   if (!values.length || !returns[scheme].some(value => value != null)) return null;
 
   const low = Math.min(0, ...values);
@@ -157,10 +160,10 @@ export function portfolioGeometry(scheme: ChartScheme, series?: PortfolioChartSe
   const attributionScale = 1.5 / Math.max(0.012, ...attribution.flatMap(pair => (
     pair ? [Math.abs(pair.investment), Math.abs(pair.fx)] : []
   )));
-  const trusses = schemeKeys.flatMap(key => {
+  const trusses = keys.flatMap(key => {
     const start = z(returns[key][1]);
     const end = z(returns[key][6]);
-    return start == null || end == null ? [] : [{ key, start, end }];
+    return start == null || end == null ? [] : [{ key, name: series.accounts[key]?.name, start, end }];
   });
 
   return {
@@ -168,7 +171,7 @@ export function portfolioGeometry(scheme: ChartScheme, series?: PortfolioChartSe
     investment: attribution.map(pair => pair ? pair.investment * attributionScale : null),
     fx: attribution.map(pair => pair ? pair.fx * attributionScale : null),
     trusses,
-    endLabel: positionLabel(scheme, unit, sampled[scheme][6], returns[scheme][6]),
+    endLabel: positionLabel(series.accounts[scheme]?.name ?? schemeName(scheme), unit, sampled[scheme][6], returns[scheme][6]),
     spyLabel: positionLabel('SPY', unit, sampled.SPY[6], returns.SPY[6]),
     demo: false,
   };

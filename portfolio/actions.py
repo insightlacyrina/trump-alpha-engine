@@ -82,4 +82,5 @@ class CorporateActions:
             return
         ledger.apply_split(
             account.account_id, action_id, symbol, Decimal(row["new_rate"]) / Decimal(row["old_rate"]), ex,
+            observed_at=now,
         )

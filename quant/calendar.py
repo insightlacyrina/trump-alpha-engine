@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 
@@ -39,12 +39,56 @@ class SessionClock:
             utc(self.calendar.session_close(session).to_pydatetime()),
         )
 
+    def replay_boundaries(
+        self, start: datetime, end: datetime, *, close_offsets: tuple[int, ...] = (30, 15, 5)
+    ) -> tuple[datetime, ...]:
+        """Exchange transitions and civil-day settlements in a bounded replay window."""
+        start, end = utc(start), utc(end)
+        if end < start or any(offset < 0 for offset in close_offsets):
+            raise ValueError("Invalid replay clock window or close offset")
+        day = start.astimezone(EASTERN).date()
+        last = end.astimezone(EASTERN).date()
+        times = set()
+        while day <= last:
+            times.add(utc(datetime.combine(day, time.min, EASTERN)))
+            label = day.isoformat()
+            if self.calendar.is_session(label):
+                opening, closing = self._bounds(label)
+                times.update(
+                    (
+                        utc(datetime.combine(day, time(4), EASTERN)),
+                        opening,
+                        closing,
+                        closing + timedelta(hours=4),
+                    )
+                )
+                times.update(closing - timedelta(minutes=offset) for offset in close_offsets)
+            day += timedelta(days=1)
+        return tuple(sorted(at for at in times if start <= at <= end))
+
     def is_regular_bar(self, end: datetime) -> bool:
         label = utc(end).astimezone(EASTERN).date().isoformat()
         if not self.calendar.is_session(label):
             return False
         opening, close = self._bounds(label)
-        return opening + BAR_SIZE <= end <= close
+        return opening + BAR_SIZE <= end <= close and (end - opening) % BAR_SIZE == timedelta(0)
+
+    def regular_bar_times(self, start: datetime, end: datetime) -> tuple[datetime, ...]:
+        start, end = utc(start), utc(end)
+        if start > end:
+            return ()
+        days = self.calendar.sessions_in_range(
+            start.astimezone(EASTERN).date().isoformat(), end.astimezone(EASTERN).date().isoformat()
+        )
+        times = []
+        for day in days:
+            opening, closing = self._bounds(day)
+            offset = max(1, -((opening - start) // BAR_SIZE))
+            stamp = opening + offset * BAR_SIZE
+            while stamp <= min(closing, end):
+                times.append(stamp)
+                stamp += BAR_SIZE
+        return tuple(times)
 
     def previous_close(self, at: datetime) -> datetime:
         session = self._session(at, "previous")

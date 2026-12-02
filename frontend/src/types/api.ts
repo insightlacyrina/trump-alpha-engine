@@ -68,6 +68,8 @@ export interface PortfolioAccount {
   code: string;
   label: string;
   version: string;
+  account_version?: string;
+  active?: boolean;
   initial_cny: Numeric;
   initial_usd: Numeric;
   nav_cny: Numeric;
@@ -78,6 +80,7 @@ export interface PortfolioAccount {
   alpha_usd: Numeric | null;
   max_drawdown: Numeric;
   fills: number;
+  benchmark_invested_at?: string | null;
   curve: { at: string; nav_cny: Numeric; nav_usd?: Numeric; drawdown: Numeric }[];
 }
 
@@ -134,6 +137,8 @@ export interface Controls {
 
 export interface Portfolio {
   version: string;
+  as_of?: string;
+  last_execution_at?: string | null;
   controls: Controls;
   accounts: PortfolioAccount[];
   positions: Position[];

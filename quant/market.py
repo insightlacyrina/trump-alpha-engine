@@ -54,7 +54,7 @@ class YFinanceMarket:
         extended: bool = False,
     ) -> list[Bar]:
         start = max(start, datetime.now(UTC) - self.intraday_retention)
-        if start >= end or not symbols:
+        if start > end or not symbols:
             return []
         async with self._lock:
             for attempt in range(self.retries + 1):

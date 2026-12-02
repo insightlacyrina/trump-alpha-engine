@@ -86,7 +86,9 @@ def _quote(
         )
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
-    if not time.tzinfo or not all(math.isfinite(price) and price >= 0 for price in (bid, ask)):
+    if not time.tzinfo or min(bid_size, ask_size) < 0 or not all(
+        math.isfinite(price) and price >= 0 for price in (bid, ask)
+    ):
         return None
     time = time.astimezone(UTC)
     elapsed = time.replace(microsecond=0) - EPOCH
@@ -185,11 +187,16 @@ class LiveQuotes:
         now: datetime,
         max_age: timedelta = DEFAULT_MAX_AGE,
     ) -> Quote | None:
+        current = self.observed(ticker, now)
+        return current if current is not None and current.fillable(now, max_age) else None
+
+    def observed(self, ticker: str, now: datetime) -> Quote | None:
+        """Current live observation, including withdrawn or otherwise unfillable BBOs."""
         ticker = ticker.upper()
         if not self.connected or ticker not in self.active or ticker not in self.wanted:
             return None
         current = self._stream.get(ticker)
-        if current and current.connection == self.connection and current.fillable(now, max_age):
+        if current and current.connection == self.connection and current.timestamp <= current.received_at <= now:
             return current
         return None
 

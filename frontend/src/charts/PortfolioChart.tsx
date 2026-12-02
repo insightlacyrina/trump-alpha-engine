@@ -5,7 +5,7 @@ import {
   type Palette, type Projector, type Scene,
 } from './axonometric';
 import {
-  portfolioGeometry, schemeName, type ChartScheme, type ChartUnit,
+  portfolioGeometry, schemeName, type ChartUnit,
   type PortfolioChartSeries, type PortfolioGeometry,
 } from './portfolioSeries';
 
@@ -35,7 +35,7 @@ function drawNegativePrism(
   }
 }
 
-function drawPortfolio(scene: Scene, data: PortfolioGeometry | null, scheme: ChartScheme) {
+function drawPortfolio(scene: Scene, data: PortfolioGeometry | null, scheme: string) {
   if (!data) {
     emptyLabel(scene, '暂无净值曲线数据');
     return;
@@ -166,7 +166,7 @@ function drawPortfolio(scene: Scene, data: PortfolioGeometry | null, scheme: Cha
       ctx.arc(pt.x, pt.y, selected ? 4 : 2.5, 0, Math.PI * 2);
       ctx.fill();
     }
-    return { end, text: schemeName(truss.key), color, selected };
+    return { end, text: truss.name ?? schemeName(truss.key), color, selected };
   }).sort((a, b) => a.end.y - b.end.y);
 
   let previousLabelY = 0;
@@ -180,7 +180,7 @@ function drawPortfolio(scene: Scene, data: PortfolioGeometry | null, scheme: Cha
 }
 
 interface Props {
-  scheme: ChartScheme;
+  scheme: string;
   series?: PortfolioChartSeries | null;
   unit?: ChartUnit;
 }
@@ -188,5 +188,6 @@ interface Props {
 export function PortfolioChart({ scheme, series, unit }: Props) {
   const geometry = useMemo(() => portfolioGeometry(scheme, series, unit), [scheme, series, unit]);
   const draw = useCallback((scene: Scene) => drawPortfolio(scene, geometry, scheme), [geometry, scheme]);
-  return <ChartCanvas id="canvas-portfolio" title={`${schemeName(scheme)}与 SPY 的净值、回撤及双币归因`} draw={draw} />;
+  const name = series?.accounts[scheme]?.name ?? schemeName(scheme);
+  return <ChartCanvas id="canvas-portfolio" title={`${name}与 SPY 的净值、回撤及双币归因`} draw={draw} />;
 }

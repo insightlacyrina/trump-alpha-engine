@@ -4,7 +4,7 @@ import { CornerTickButton } from '../components/CornerTickButton';
 import { Hero, Spark, ViewHeader } from '../components/layout';
 import { RiskControl, type ControlUI } from '../components/RiskControl';
 import { DeepHint, SafeAreaSubmenu, useHypertext, WikiLink } from '../interactive';
-import { clock, missing, money, number, rate, statusLabel, type Engine } from '../lib/data';
+import { clock, missing, money, number, rate, snapshotTime, statusLabel, type Engine } from '../lib/data';
 import { decisionId, symbolId } from '../lib/entities';
 import type { Fill, Order, PortfolioAccount, Position } from '../types/api';
 
@@ -104,33 +104,50 @@ function LiveLedger({ book, positions, orders, fills, engine }: {
 
 export function Portfolio({ engine, demo, control }: { engine: Engine; demo: boolean; control: ControlUI }) {
   const [scheme, setScheme] = useState<ChartScheme>('A');
+  const [selection, setSelection] = useState('');
   const [unit, setUnit] = useState<ChartUnit>('indexed');
   const [book, setBook] = useState<Book>('positions');
   const portfolio = engine.portfolio;
-  const active = portfolio?.accounts.filter(account => account.version === portfolio.version) ?? [];
+  const available = portfolio?.accounts ?? [];
+  const isActive = (account: PortfolioAccount) => account.active ?? account.version === portfolio?.version;
+  const active = available.filter(isActive);
   const accounts = Object.fromEntries(active.map(account => [account.code, account])) as Record<string, PortfolioAccount | undefined>;
-  const account = accounts[scheme === 'SPY' ? 'D' : scheme];
+  const account = available.find(entry => entry.account_id === selection)
+    ?? accounts[scheme === 'SPY' ? 'D' : scheme] ?? active[0] ?? available[0];
+  const selectedScheme = schemes.find(key => accounts[key === 'SPY' ? 'D' : key]?.account_id === account?.account_id);
+  const chartKey = demo ? scheme : selectedScheme ?? account?.account_id ?? scheme;
   const positions = portfolio?.positions.filter(item => item.account_id === account?.account_id) ?? [];
   const orders = portfolio?.orders.filter(item => item.account_id === account?.account_id) ?? [];
   const fills = portfolio?.fills.filter(item => item.account_id === account?.account_id) ?? [];
   const allWorking = portfolio?.orders.filter(item => ['pending', 'partially_filled'].includes(item.status)).length ?? 0;
-  const chartSeries: PortfolioChartSeries | null = active.length ? {
-    accounts: Object.fromEntries(schemes.flatMap(key => {
+  const chartSeries: PortfolioChartSeries | null = account ? {
+    accounts: Object.fromEntries([...schemes.flatMap(key => {
       const entry = accounts[key === 'SPY' ? 'D' : key];
-      return entry ? [[key, { points: entry.curve }]] : [];
-    })), unit,
+      if (!entry || (key === 'SPY' && !entry.fills)) return [];
+      const points = key === 'SPY' && entry.benchmark_invested_at
+        ? entry.curve.filter(point => Date.parse(point.at) >= Date.parse(entry.benchmark_invested_at!)) : entry.curve;
+      return [[key, { points }]];
+    }), ...(selectedScheme ? [] : [[chartKey, { points: account.curve, name: `方案 ${account.code}` }]])]), unit,
   } : null;
   const counts = demo ? { positions: 4, orders: 2, fills: 28 } :
     { positions: positions.length, orders: orders.length, fills: account?.fills ?? fills.length };
   const demoValues = demoSchemes[scheme];
   const usdRet = account?.as_of && Number(account.initial_usd) > 0 ? Number(account.nav_usd) / Number(account.initial_usd) - 1 : null;
   const delta = usdRet != null && account?.return_cny != null ? Number(account.return_cny) - usdRet : null;
-  const conclusion = demo ? demoConclusion(scheme) : !account?.as_of ? '等待模拟盘估值' : usdRet != null ?
+  const conclusion = demo ? demoConclusion(scheme) : account?.code === 'D' && !account.fills ? '等待 SPY 基准成交'
+    : !account?.as_of ? '等待模拟盘估值' : usdRet != null ?
     <>纯投资贡献 <span className="num">{rate(usdRet, 2, true)}</span>，<WikiLink id="TERM-FX" term>汇率及折算贡献</WikiLink> <span className="num">{rate(delta, 2, true)}</span></>
     : '等待双币归因数据';
   const paused = control.controls?.paused === true;
   const pauseCaption = !control.controls ? '未启用' : control.controls.flatten ? '平仓中'
     : control.controls.cancel ? '撤单中' : paused ? '已暂停' : '运行中';
+  const { status, asOf } = engine.portfolioSync;
+  const syncNotice = {
+    loading: '正在连接模拟盘。', ready: '', disabled: '模拟盘未启用。',
+    unauthorized: '无法读取组合。请在「设置与风控」检查 Bearer 令牌。',
+    error: asOf ? `组合连接中断 · 显示 ${snapshotTime(asOf)} ET 的最后快照。` : '暂时无法读取组合数据。',
+    stale: asOf ? `组合数据滞后 · 执行引擎最后更新于 ${snapshotTime(asOf)} ET。` : '模拟盘正在等待首次更新。',
+  }[status];
 
   return <section className="view" id="view-portfolio">
     <ViewHeader title="资产组合与双币归因">
@@ -145,11 +162,19 @@ export function Portfolio({ engine, demo, control }: { engine: Engine; demo: boo
       </DeepHint>
     </ViewHeader>
     {control.message && <p className="status-feedback" role="status">{control.message}</p>}
+    {!demo && syncNotice && <p className="status-feedback" role="status">{syncNotice}</p>}
     <div className="control-bar">
       <div className="segmented" role="group" aria-label="模拟方案直选">
-        {schemes.map(key => <CornerTickButton key={key} className="seg-btn" active={scheme === key} onClick={() => setScheme(key)}>
+        {schemes.map(key => <CornerTickButton key={key} className="seg-btn" active={(demo ? scheme : selectedScheme) === key}
+          disabled={!demo && !accounts[key === 'SPY' ? 'D' : key]} onClick={() => { setScheme(key); setSelection(''); }}>
           {key === 'SPY' ? '基准 · SPY' : `方案 ${key}${demo ? ' · ' + demoSchemes[key].name : accounts[key]?.label ? ' · ' + accounts[key]?.label : ''}`}
         </CornerTickButton>)}
+        {!demo && available.length > 0 && <select aria-label="选择模拟账户" className="portfolio-account-select"
+          value={account?.account_id} onChange={event => setSelection(event.currentTarget.value)}>
+          {available.map(entry => <option key={entry.account_id} value={entry.account_id}>
+            {entry.code} · {entry.label}{isActive(entry) ? '' : ` · ${entry.account_version ?? entry.version}`}
+          </option>)}
+        </select>}
       </div>
       <div className="segmented" role="group" aria-label="归因口径">
         {units.map(([key, label]) => <CornerTickButton key={key} className="seg-btn" active={unit === key} onClick={() => setUnit(key)}>{label}</CornerTickButton>)}
@@ -161,7 +186,7 @@ export function Portfolio({ engine, demo, control }: { engine: Engine; demo: boo
           unit === 'usd' ? money(demo ? demoValues.usd : account?.nav_usd, 'USD') : money(demo ? demoValues.cny : account?.nav_cny, 'CNY')],
         ['累计回报', rate(unit === 'usd' ? demo ? demoValues.usdRet : usdRet : demo ? demoValues.ret : account?.return_cny, 2, true)],
       ]}>
-      <PortfolioChart key={demo ? 'demo' : 'live'} scheme={scheme} series={demo ? undefined : chartSeries} unit={unit} />
+      <PortfolioChart key={demo ? 'demo' : 'live'} scheme={chartKey} series={demo ? undefined : chartSeries} unit={unit} />
     </Hero>
     <div className="sec-head">
       <div className="segmented" role="group" aria-label="账本切换">

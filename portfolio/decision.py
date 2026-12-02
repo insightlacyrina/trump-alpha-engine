@@ -12,9 +12,10 @@ from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 from common.models import Ticker
 from research.surprise import proposal_net
 
+from .types import QUANTITY_STEP
+
 ZERO = Decimal(0)
 ONE = Decimal(1)
-QUANTITY_STEP = Decimal("0.000001")
 Kind = Literal["speech", "executive_order", "tariff", "procurement", "regulation", "reversal",
                "oge_disclosure", "public_filing", "other", "benchmark"]
 
@@ -76,6 +77,8 @@ class Decision(BaseModel):
     catalyst_strength: Decimal
     expected_horizon: Literal["1h", "1d", "5d", "hold"]
     expected_return: Decimal | None
+    research_signal: dict | None = None
+    risk_estimate: dict | None = None
     invalidation_conditions: list[str]
     structured_invalidation: list[Literal["stop_loss", "holding_deadline", "verified_policy_reversal"]] = Field(
         default_factory=list

@@ -10,6 +10,8 @@ from typing import Literal
 ZERO = Decimal(0)
 ONE = Decimal(1)
 STARTING_CAPITAL_CNY = Decimal(10000)
+QUANTITY_STEP = Decimal("0.000001")
+PAPER_QUANTITY_STEP = Decimal("0.000000001")
 OrderStatus = Literal["pending", "partially_filled", "filled", "canceled", "expired", "rejected"]
 ACTIVE_STATUSES = frozenset({"pending", "partially_filled"})
 TERMINAL_STATUSES = frozenset({"filled", "canceled", "expired", "rejected"})

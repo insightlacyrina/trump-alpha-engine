@@ -29,12 +29,16 @@ def bar(symbol, stamp, close, volume=10):
 class FixtureMarket:
     source_name = "Synthetic prices for quant tests"
 
-    def __init__(self, rows):
+    def __init__(self, rows, now):
         self.rows = rows
+        self.now = now
 
     async def bars(self, symbols, start, end, *, extended=False):
         # Deliberately disregard cutoffs to verify defense against adapter lookahead.
         return [row for row in self.rows if row["symbol"] in symbols]
+
+    def engine(self, store):
+        return QuantEngine(self, store, receipt_clock=lambda: self.now)
 
 
 @pytest.fixture
@@ -139,13 +143,15 @@ async def test_paper_catches_up_and_replay_cannot_change_entry_or_checks(store):
     ]
     rows = [bar("F", at, price) for at, price in zip(times, (99, 100, 101, 104, 102, 98), strict=True)]
     rows.extend(bar("SPY", at, price) for at, price in zip(times, (99, 100, 100, 101, 102, 102), strict=True))
-    engine = QuantEngine(FixtureMarket(rows), store)
+    market = FixtureMarket(rows, occurred)
+    engine = market.engine(store)
     trade = await engine.record("event", _strategy(), as_of=occurred)
     assert trade["signals"][0]["quote"]["close"] == 100
     assert store.list_paper_signals()[0].get("entry_price") is None
     assert await engine.observe_due(now=occurred) == 0
 
-    assert await engine.observe_due(now=utc("2025-12-15T15:00:00")) == 3
+    market.now = utc("2025-12-15T15:00:00")
+    assert await engine.observe_due(now=market.now) == 3
     saved = store.list_paper_signals()[0]
     observations = {row["horizon"]: row for row in store.list_paper_observations()}
     assert saved["entry_price"] == 101
@@ -170,26 +176,68 @@ async def test_research_car_accumulates_observed_excess_returns_and_is_asof_mask
     occurred = utc("2025-12-08T14:52:00")
     times = [utc(v) for v in ("2025-12-08T14:50:00", "2025-12-08T14:55:00", "2025-12-08T15:55:00")]
     pairs = [(100, 100), (102, 101), (105, 102)]
+    clock = SessionClock()
+    expected_times = clock.regular_bar_times(times[0], times[-1])
+    missing = utc("2025-12-08T15:25:00")
+    observed = {stamp: prices for stamp, prices in zip(times, pairs, strict=True)}
     rows = [
         bar(symbol, at, prices[i])
-        for at, prices in zip(times, pairs, strict=True)
+        for at in expected_times
+        for prices in [observed.get(at, pairs[1])]
         for i, symbol in enumerate(("F", "SPY"))
+        if (symbol, at) != ("SPY", missing)
     ]
-    engine = QuantEngine(FixtureMarket(rows), store)
+    market = FixtureMarket(rows, occurred)
+    engine = market.engine(store)
     await engine.schedule_event_study("analog", ["F"], occurred, tags=["trade"])
     await engine.observe_due(now=utc("2025-12-08T15:54:00"))
     assert store.event_studies(["analog"]) == []
 
     latest = utc("2025-12-08T16:10:00")
-    await engine.observe_due(now=latest)
-    assert store.event_studies(["analog"], as_of=utc("2025-12-08T16:09:00")) == []
-    row = store.event_studies(["analog"], as_of=latest)[0]
+    market.now = latest
+    await engine.observe_due(now=market.now)
+    assert store.event_studies(["analog"], as_of=latest) == []
+    retry = latest + timedelta(minutes=15)
+    job = store.list_study_jobs(retry)[0]
+    assert job["coverage"]["1h"] == {"expected_bars": len(expected_times), "missing_paired_bars": 1,
+                                      "status": "incomplete"}
+    assert "1h" not in job["done_horizons"]
+
+    rows.append(bar("SPY", missing, 101))
+    market.now = retry + timedelta(seconds=2)
+    await engine.observe_due(now=retry)
+    assert store.event_studies(["analog"], as_of=retry) == []
+    row = store.event_studies(["analog"], as_of=market.now)[0]
     expected = (102 / 100 - 101 / 100) + (105 / 102 - 102 / 101)
     assert row["car_1h"] == pytest.approx(expected)
     assert accumulated_abnormal_return(pairs) == pytest.approx(expected)
     assert row["car_1d"] is None and row["tags"] == ["trade"]
 
-    found = await engine.record("later", _strategy(), as_of=latest, similar_event_ids=["analog"])
+    found = await engine.record("later", _strategy(), as_of=market.now, similar_event_ids=["analog"])
     stats = found["signals"][0]["historical_car"]["1h"]
     assert stats["n"] == 1 and stats["average_car"] == pytest.approx(expected)
     assert stats["win_rate_ci95"][0] < stats["directional_win_rate"]
+
+
+async def test_ohlcv_next_day_correction_keeps_original_cutoff_and_fetch_receipt(store):
+    old_bar = utc("2025-12-08T20:55:00")
+    first_receipt = utc("2025-12-08T20:56:00")
+    correction = utc("2025-12-09T16:00:00")
+    market = FixtureMarket([bar("F", old_bar, 100)], first_receipt)
+    engine = market.engine(store)
+    assert (await engine.market_context(["F"]))["F"]["close"] == 100
+
+    market.rows = [bar("F", old_bar, 125)]
+    market.now = correction
+    old = (await engine.market_context(["F"], as_of=first_receipt))["F"]
+    assert old["close"] == 100 and old["received_at"] == first_receipt.isoformat()
+    assert store.latest_quotes(["F"], as_of=correction - timedelta(microseconds=1))[0]["close"] == 100
+    revised = store.latest_quotes(["F"], as_of=correction)[0]
+    assert revised["close"] == 125 and revised["received_at"] == correction
+
+
+def test_expected_regular_bar_grid_skips_non_sessions_and_respects_early_close():
+    times = SessionClock().regular_bar_times(utc("2025-11-28T17:54:00"), utc("2025-12-01T14:41:00"))
+    assert times == tuple(utc(value) for value in (
+        "2025-11-28T17:55:00", "2025-11-28T18:00:00", "2025-12-01T14:35:00", "2025-12-01T14:40:00",
+    ))

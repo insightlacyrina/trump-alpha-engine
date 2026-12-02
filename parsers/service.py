@@ -110,6 +110,16 @@ class Parser:
                 )
             """)
             db.execute("CREATE INDEX IF NOT EXISTS document_versions ON revisions(document_key, observed)")
+            existing = {row[1] for row in db.execute("PRAGMA table_info(revisions)")}
+            for column in ("stage", "received", "prior_id", "prior_stage"):
+                if column not in existing:
+                    db.execute(f"ALTER TABLE revisions ADD COLUMN {column} TEXT")
+            db.execute("""
+                UPDATE revisions SET stage=CASE
+                    WHEN instr(event_id, ':public_inspection')>0 THEN 'public_inspection'
+                    WHEN instr(event_id, ':published')>0 THEN 'published'
+                    ELSE '' END, received=observed WHERE stage IS NULL
+            """)
 
     @contextlib.contextmanager
     def database(self) -> Iterator[sqlite3.Connection]:
@@ -155,31 +165,53 @@ class Parser:
                 metadata["transcribed"] = True
                 text = "\n\n".join(part for part in [text, transcript] if part)
         if metadata.get("document_key") and text.strip():
-            metadata["clause_diff"] = await asyncio.to_thread(self.record, event, metadata, text)
+            diff, prior_id, prior_stage = await asyncio.to_thread(self.record, event, metadata, text)
+            metadata.update(clause_diff=diff, document_prior_id=prior_id, document_prior_stage=prior_stage)
         return event.model_copy(update={"text": text, "metadata": metadata})
 
-    def record(self, event: RawEvent, metadata: dict, text: str) -> str:
+    def record(self, event: RawEvent, metadata: dict, text: str) -> tuple[str, str | None, str | None]:
         key = str(metadata["document_key"])
         when = event.published_at.astimezone(UTC).isoformat()
+        received = event.received_at.astimezone(UTC).isoformat()
+        stage = str(metadata.get("document_stage") or "")
         with self.database() as db:
-            existing = db.execute("SELECT diff FROM revisions WHERE event_id=?", (event.id,)).fetchone()
+            existing = db.execute("SELECT diff,prior_id,prior_stage FROM revisions WHERE event_id=?", (event.id,)).fetchone()
             if existing:
-                return existing[0]
+                return existing
+            revision_of = metadata.get("revision_of")
             prior = db.execute("""
-                SELECT contents FROM revisions WHERE document_key=? AND observed < ?
-                ORDER BY observed DESC LIMIT 1
-            """, (key, when)).fetchone()
+                SELECT event_id,stage,contents FROM revisions
+                WHERE document_key=? AND received<=? AND (
+                    (event_id=? AND stage=?) OR
+                    ((stage=? OR (stage='' AND ?!='public_inspection')) AND observed<?) OR
+                    (?='published' AND stage='public_inspection')
+                )
+                ORDER BY CASE WHEN event_id=? THEN 0 WHEN stage=? THEN 1 ELSE 2 END,
+                         observed DESC, received DESC, event_id DESC LIMIT 1
+            """, (key, received, revision_of, stage, stage, stage, when, stage, revision_of, stage)).fetchone()
+            corrections = [str(value) for value in metadata.get("correction_document_keys", [])][:20]
+            if not prior and corrections:
+                marks = ",".join("?" for _ in corrections)
+                prior = db.execute(f"""
+                    SELECT event_id,stage,contents FROM revisions
+                    WHERE document_key IN ({marks}) AND stage='published' AND received<=?
+                    ORDER BY observed DESC,received DESC,event_id DESC LIMIT 1
+                """, (*corrections, received)).fetchone()
             references = [str(number) for number in metadata.get("executive_order_references", [])][:20]
             if not prior and references:
                 marks = ",".join("?" for _ in references)
-                prior = db.execute(f"""SELECT contents FROM revisions
-                    WHERE order_number IN ({marks}) AND observed < ?
-                    ORDER BY observed DESC LIMIT 1""", (*references, when)).fetchone()
-            diff = clause_diff(prior[0], text) if prior else ""
-            db.execute("INSERT INTO revisions VALUES (?,?,?,?,?,?)", (
-                event.id, key, str(metadata.get("executive_order_number") or ""), when, text, diff,
+                prior = db.execute(f"""SELECT event_id,stage,contents FROM revisions
+                    WHERE order_number IN ({marks}) AND observed<? AND received<=? AND stage!='public_inspection'
+                    ORDER BY observed DESC,received DESC,event_id DESC LIMIT 1""", (*references, when, received)).fetchone()
+            prior_id, prior_stage, contents = prior if prior else (None, None, "")
+            diff = clause_diff(contents, text) if prior else ""
+            db.execute("""INSERT INTO revisions
+                (event_id,document_key,order_number,observed,contents,diff,stage,received,prior_id,prior_stage)
+                VALUES (?,?,?,?,?,?,?,?,?,?)""", (
+                event.id, key, str(metadata.get("executive_order_number") or ""), when, text, diff, stage, received,
+                prior_id, prior_stage,
             ))
-            return diff
+            return diff, prior_id, prior_stage
 
     async def fetch(self, url: str, limit: int) -> bytes:
         for _ in range(4):

@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 RETRY = timedelta(minutes=15)
 EXIT_GRACE = timedelta(days=2)
-STUDY_METHODOLOGY = "sum of synchronized 5m target-minus-benchmark returns from a pre-event close"
+STUDY_METHODOLOGY = "sum of target-minus-benchmark returns over every expected XNYS 5m bar from a pre-event close"
 
 
 class QuantEngine:
@@ -37,6 +37,7 @@ class QuantEngine:
         clock: SessionClock | None = None,
         batch_size: int = 16,
         quote_source: QuoteSource | None = None,
+        receipt_clock: Callable[[], datetime] | None = None,
     ):
         self.market = market
         self.store = store
@@ -45,6 +46,7 @@ class QuantEngine:
         self.clock = clock or SessionClock()
         self.batch_size = batch_size
         self.quote_source = quote_source
+        self._now = receipt_clock or (lambda: datetime.now(UTC))
         self.study_observer: Callable[[dict, dict[str, tuple[datetime, float]], datetime], Awaitable[None]] | None = None
         self._observe_lock = asyncio.Lock()
 
@@ -53,26 +55,33 @@ class QuantEngine:
         return getattr(self.market, "source_name", type(self.market).__name__)
 
     async def _bars(
-        self, symbols: Sequence[str], start: datetime, end: datetime, *, extended: bool = False
-    ) -> list[Bar]:
+        self, symbols: Sequence[str], start: datetime, end: datetime, *, extended: bool = False,
+        as_of: datetime | None = None,
+    ) -> tuple[list[Bar], datetime]:
         if start > end or not symbols:
-            return []
+            return [], as_of or utc(self._now())
         try:
             rows = await self.market.bars(symbols, start, end, extended=extended)
         except MarketDataUnavailable as exc:
             LOGGER.warning("Market prices unavailable from %s: %s", self.source, exc)
-            return []
+            rows = []
+        received = utc(self._now())
         clean = {}
         for bar in rows:
             timestamp = utc(bar["timestamp"])
             if (
-                start <= timestamp <= end
+                start <= timestamp <= min(end, received)
                 and bar["symbol"] in symbols
                 and math.isfinite(bar["close"])
                 and bar["close"] > 0
             ):
-                clean[bar["symbol"], timestamp] = {**bar, "timestamp": timestamp}
-        return list(clean.values())
+                clean[bar["symbol"], timestamp] = {
+                    **bar, "timestamp": timestamp, "received_at": received, "available_at": received,
+                    "source": self.source,
+                }
+        self.store.write_quotes(clean.values())
+        cutoff = utc(as_of or received)
+        return self.store.quote_bars(symbols, start, end, as_of=cutoff), cutoff
 
     async def _quotes(self, symbols: Sequence[str], now: datetime) -> dict[str, dict]:
         if self.quote_source is None:
@@ -86,26 +95,21 @@ class QuantEngine:
     async def market_context(
         self, symbols: Iterable[str], *, as_of: datetime | None = None, include_book: bool = True
     ) -> dict[str, dict]:
-        now = utc(as_of or datetime.now(UTC))
+        now = utc(as_of or self._now())
         symbols = tuple(dict.fromkeys(symbols))
         if not symbols:
             return {}
         by_symbol: dict[str, list[Bar]] = {symbol: [] for symbol in symbols}
-        window = self._bars(symbols, now - timedelta(days=14), now, extended=True)
+        window = self._bars(symbols, now - timedelta(days=14), now, extended=True, as_of=as_of)
         if include_book and self.quote_source is not None:
-            rows, book = await asyncio.gather(window, self._quotes(symbols, now))
+            (rows, cutoff), book = await asyncio.gather(window, self._quotes(symbols, now))
         else:
-            rows, book = await window, {}
+            (rows, cutoff), book = await window, {}
         for row in rows:
             by_symbol[row["symbol"]].append(row)
-        self.store.write_quotes(
-            {**max(group, key=lambda row: row["timestamp"]), "available_at": now, "source": self.source}
-            for group in by_symbol.values()
-            if group
-        )
         prior_close = self.clock.previous_close(now)
         result = {
-            symbol: {"source": self.source, **snapshot(rows, prior_close, now)}
+            symbol: {"source": self.source, **snapshot(rows, prior_close, cutoff)}
             for symbol, rows in by_symbol.items()
         }
         for symbol, best_offer in book.items():
@@ -121,7 +125,7 @@ class QuantEngine:
         as_of: datetime | None = None,
         similar_event_ids: Iterable[str] = (),
     ) -> dict:
-        now = utc(as_of or datetime.now(UTC))
+        now = utc(as_of or self._now())
         analog_ids = [key for key in dict.fromkeys(similar_event_ids) if key != event_id]
         records = []
         for trade in strategy.trades:
@@ -188,9 +192,9 @@ class QuantEngine:
 
     async def _pairs(
         self, ticker: str, benchmark: str, start: datetime, end: datetime
-    ) -> dict[datetime, tuple[float, float]]:
+    ) -> tuple[dict[datetime, tuple[float, float]], datetime]:
         symbols = tuple(dict.fromkeys((ticker, benchmark)))
-        rows = await self._bars(symbols, start, end)
+        rows, received = await self._bars(symbols, start, end)
         grouped: dict[str, dict[datetime, float]] = {symbol: {} for symbol in symbols}
         for row in rows:
             stamp = row["timestamp"]
@@ -200,7 +204,7 @@ class QuantEngine:
         return {
             stamp: (target[stamp], broad_market[stamp])
             for stamp in sorted(target.keys() & broad_market.keys())
-        }
+        }, received
 
     @staticmethod
     def _exit(pairs: dict[datetime, tuple[float, float]], due: datetime) -> datetime | None:
@@ -215,7 +219,7 @@ class QuantEngine:
                 self.store.put_paper_signal({**signal, "check_after": expected_entry})
                 return 0
             entry_deadline = self.clock.due_times(expected_entry, completed_bar=True)["1d"]
-            pairs = await self._pairs(ticker, benchmark, expected_entry, min(now, entry_deadline))
+            pairs, received = await self._pairs(ticker, benchmark, expected_entry, min(now, entry_deadline))
             if not pairs:
                 expired = now > entry_deadline + EXIT_GRACE
                 self.store.put_paper_signal(
@@ -232,6 +236,7 @@ class QuantEngine:
             signal = {
                 **signal,
                 "entry_at": entry_at,
+                "entry_observed_at": max(now, received).isoformat(),
                 "entry_price": entry_price,
                 "entry_benchmark": entry_benchmark,
                 "status": "tracking",
@@ -249,7 +254,7 @@ class QuantEngine:
             if key not in completed | expired and timestamp <= now
         }
         if ready:
-            pairs = await self._pairs(
+            pairs, received = await self._pairs(
                 ticker, benchmark, min(ready.values()), min(now, max(ready.values()) + BAR_SIZE)
             )
         sign = 1 if signal["direction"] == "long" else -1
@@ -269,7 +274,7 @@ class QuantEngine:
                     "horizon": horizon,
                     "due_at": timestamp,
                     "observed_at": observed_at,
-                    "backfilled_at": now.isoformat(),
+                    "backfilled_at": max(now, received).isoformat(),
                     "exit_price": exit_price,
                     "benchmark_price": benchmark_price,
                     "gross_return": sign * asset_return,
@@ -299,7 +304,7 @@ class QuantEngine:
     ) -> None:
         occurred_at = utc(occurred_at)
         tags = tuple(dict.fromkeys(tags))
-        due = self.clock.due_times(occurred_at)
+        due = {key: self._study_end(value) for key, value in self.clock.due_times(occurred_at).items()}
         baseline_at = self.clock.pre_event_bar(occurred_at)
         for ticker in dict.fromkeys(tickers):
             self.store.put_study_job(
@@ -317,30 +322,43 @@ class QuantEngine:
                 insert_only=True,
             )
 
+    def _study_end(self, timestamp: datetime) -> datetime:
+        return timestamp if self.clock.is_regular_bar(timestamp) else self.clock.next_entry(timestamp)
+
     async def _observe_study(self, job: dict, now: datetime) -> None:
         done_horizons = set(job.get("done_horizons", []))
-        due = {key: utc(value) for key, value in job["due"].items()}
-        ready = {key: value for key, value in due.items() if key not in done_horizons and value <= now}
+        expired_horizons = set(job.get("expired_horizons", []))
+        due = {key: self._study_end(utc(value)) for key, value in job["due"].items()}
+        ready = {key: value for key, value in due.items() if key not in done_horizons | expired_horizons and value <= now}
         if not ready:
             return
         baseline = utc(job["baseline_at"])
-        pairs = await self._pairs(
-            job["ticker"], job["benchmark"], baseline, min(now, max(ready.values()) + BAR_SIZE)
+        pairs, received = await self._pairs(
+            job["ticker"], job["benchmark"], baseline, max(ready.values())
         )
+        computed_at = max(now, received)
+        coverage = job.get("coverage", {}).copy()
+        proofs = {}
         results = {}
         observed = {}
         for horizon, timestamp in ready.items():
-            exit_at = self._exit(pairs, timestamp)
-            if baseline in pairs and exit_at is not None:
-                car = accumulated_abnormal_return([pair for stamp, pair in pairs.items() if stamp <= exit_at])
+            expected = self.clock.regular_bar_times(baseline, timestamp)
+            missing = [stamp for stamp in expected if stamp not in pairs]
+            complete = len(expected) >= 2 and expected[0] == baseline and expected[-1] == timestamp and not missing
+            coverage[horizon] = {"expected_bars": len(expected), "missing_paired_bars": len(missing),
+                                 "status": "complete" if complete else "incomplete"}
+            if complete:
+                car = accumulated_abnormal_return([pairs[stamp] for stamp in expected])
                 if not math.isfinite(car):
                     continue
                 results[f"car_{horizon}"] = car
-                results[f"available_{horizon}"] = now
-                observed[horizon] = (exit_at, car)
+                results[f"available_{horizon}"] = computed_at
+                proofs[horizon] = {**coverage[horizon], "baseline_at": baseline, "exit_at": timestamp,
+                                   "received_at": received, "source": self.source}
+                observed[horizon] = (timestamp, car)
                 done_horizons.add(horizon)
             elif now > timestamp + EXIT_GRACE:
-                done_horizons.add(horizon)
+                expired_horizons.add(horizon)
         if results:
             self.store.write_event_study(
                 job["event_id"],
@@ -349,12 +367,13 @@ class QuantEngine:
                 methodology=f"{STUDY_METHODOLOGY}; source: {self.source}",
                 tags=job["tags"],
                 occurred_at=job["occurred_at"],
-                available_at=now,
+                available_at=computed_at,
+                coverage=proofs,
                 **results,
             )
             if self.study_observer is not None:
-                await self.study_observer(job, observed, max(now, datetime.now(UTC)))
-        remaining = set(HORIZONS) - done_horizons
+                await self.study_observer(job, observed, computed_at)
+        remaining = set(HORIZONS) - done_horizons - expired_horizons
         check_after = min((max(due[key], now + RETRY) for key in remaining), default=now)
         self.store.put_study_job(
             {
@@ -362,11 +381,13 @@ class QuantEngine:
                 "check_after": check_after,
                 "done": not remaining,
                 "done_horizons": sorted(done_horizons),
+                "expired_horizons": sorted(expired_horizons),
+                "coverage": coverage,
             }
         )
 
     async def observe_due(self, *, now: datetime | None = None) -> int:
-        now = utc(now or datetime.now(UTC))
+        now = utc(now or self._now())
         async with self._observe_lock:
             written = 0
             for signal in self.store.list_pending_paper(now, limit=self.batch_size):
